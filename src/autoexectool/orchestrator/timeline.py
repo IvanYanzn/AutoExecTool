@@ -8,6 +8,7 @@
 - include  流程引用展开（use_playbook）
 - node     节点（步骤）状态（可含 duration_sec）
 - exec     实际执行内容（命令/上传路径等）
+- progress 传输进度或长时间执行心跳
 - return   返回摘要（exit_code、success、message）
 - output   标准输出/错误预览（全文在同目录 .out/.err）
 - error    错误与异常
@@ -31,6 +32,7 @@ CAT_LABELS: dict[str, str] = {
     "include": "引用",
     "node": "节点",
     "exec": "执行",
+    "progress": "进度",
     "return": "返回",
     "output": "输出",
     "error": "错误",
@@ -44,6 +46,7 @@ CAT_TO_KIND: dict[str, str] = {
     "include": "meta",
     "node": "step",
     "exec": "info",
+    "progress": "info",
     "return": "info",
     "output": "info",
     "error": "fail",

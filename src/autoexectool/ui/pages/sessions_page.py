@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -19,6 +21,16 @@ from autoexectool.app.container import AppContainer
 from autoexectool.application.session_service import SessionService
 from autoexectool.orchestrator.timeline import TimelineReader
 from autoexectool.ui.widgets.log_console import LogConsole
+
+
+def _format_started_at(value: datetime | None) -> str:
+    if value is None:
+        return "-"
+    moment = value
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 class SessionsPage(QWidget):
@@ -60,10 +72,14 @@ class SessionsPage(QWidget):
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["ID", "流程", "状态", "触发", "失败步", "摘要"]
+            ["执行时间", "流程", "状态", "触发", "失败步", "摘要", "ID"]
         )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         left_layout.addWidget(self.table, 2)
@@ -103,21 +119,29 @@ class SessionsPage(QWidget):
             i = self.table.rowCount()
             self.table.insertRow(i)
             vals = [
-                s.id,
+                _format_started_at(s.started_at),
                 s.playbook_name,
                 s.status,
                 s.trigger,
                 s.failed_step_key or "-",
                 s.summary,
+                s.id,
             ]
             for c, v in enumerate(vals):
-                self.table.setItem(i, c, QTableWidgetItem(str(v)))
+                item = QTableWidgetItem(str(v))
+                if c == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, s.id)
+                self.table.setItem(i, c, item)
 
     def _selected_id(self) -> str | None:
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return None
-        return self.table.item(rows[0].row(), 0).text()
+        item = self.table.item(rows[0].row(), 0)
+        if item is None:
+            return None
+        stored = item.data(Qt.ItemDataRole.UserRole)
+        return str(stored) if stored else None
 
     def _on_select(self) -> None:
         self._load_steps()
@@ -159,6 +183,10 @@ class SessionsPage(QWidget):
             return
         reader = TimelineReader(path)
         for event in reader.iter_all():
+            data = event.get("data")
+            message = str(event.get("message") or "")
+            if (isinstance(data, dict) and data.get("heartbeat")) or message.startswith("仍在执行"):
+                continue
             self.timeline_view.append_event(event)
 
     def _rerun(self, from_failed: bool) -> None:

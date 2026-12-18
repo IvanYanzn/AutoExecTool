@@ -57,9 +57,11 @@ def expand_playbook_groups(
                 # 组级 schedule 仅作用于第一个展开步；host 默认继承引用步
                 schedule = step.schedule if idx == 0 else raw.get("schedule")
                 host_ref = raw.get("host") if raw.get("host") else step.host
+                child_id = str(raw.get("id") or action)
+                parent_path = step.display_path or step.id
                 expanded.append(
                     StepSpec(
-                        id=f"{step.id}.{raw.get('id') or action}",
+                        id=f"{step.id}.{child_id}",
                         action=str(action),
                         params=params,
                         schedule=schedule,
@@ -71,6 +73,10 @@ def expand_playbook_groups(
                         success_when=raw.get("success_when") or step.success_when,
                         parallel_group=raw.get("parallel_group") or step.parallel_group,
                         host=str(host_ref).strip() if host_ref else None,
+                        display_path=f"{parent_path} / {child_id}",
+                        child_stage=step.child_stage,
+                        lane=step.lane,
+                        scope_vars=dict(step.scope_vars),
                     )
                 )
         new_stages.append(

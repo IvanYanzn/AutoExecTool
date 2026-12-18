@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -42,6 +43,18 @@ def _format_elapsed(seconds: float) -> str:
     if h:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+def _progress_pct(message: str) -> str:
+    """从进度文案里取出「36%」这类百分比。心跳句没有百分比。"""
+    start = message.rfind("（")
+    end = message.rfind("）")
+    if start < 0 or end <= start:
+        return ""
+    inner = message[start + 1 : end].strip()
+    if "%" not in inner:
+        return ""
+    return inner
 
 
 class _ExecuteWorker(QObject):
@@ -151,6 +164,7 @@ class RunSessionPanel(QWidget):
         self._step_t0: float | None = None
         self._step_name: str = ""
         self._step_running: bool = False
+        self._running_steps: dict[str, dict[str, float | str]] = {}
         self._task_elapsed_final: str = ""
         self._step_elapsed_final: str = ""
 
@@ -200,15 +214,25 @@ class RunSessionPanel(QWidget):
         row.addWidget(self.btn_run)
         row.addWidget(self.btn_cancel)
         row.addStretch(1)
+        layout.addLayout(row)
+
+        status = QHBoxLayout()
         self.elapsed_task_label = QLabel("任务 —")
         self.elapsed_task_label.setObjectName("MutedLabel")
         self.elapsed_task_label.setToolTip("本标签当前任务已执行时长")
+        self.elapsed_task_label.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
         self.elapsed_step_label = QLabel("节点 —")
         self.elapsed_step_label.setObjectName("MutedLabel")
-        self.elapsed_step_label.setToolTip("当前节点已执行时长（进入「执行中」后开始计时）")
-        row.addWidget(self.elapsed_task_label)
-        row.addWidget(self.elapsed_step_label)
-        layout.addLayout(row)
+        self.elapsed_step_label.setToolTip("当前正在执行的节点；并行时每路各显示一条")
+        self.elapsed_step_label.setWordWrap(True)
+        self.elapsed_step_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        status.addWidget(self.elapsed_task_label)
+        status.addWidget(self.elapsed_step_label, 1)
+        layout.addLayout(status)
 
         self.output = LogConsole()
         layout.addWidget(self.output, 1)
@@ -305,6 +329,7 @@ class RunSessionPanel(QWidget):
             self._step_t0 = None
             self._step_name = ""
             self._step_running = False
+            self._running_steps = {}
             self._task_elapsed_final = ""
             self._step_elapsed_final = ""
             self._refresh_elapsed()
@@ -325,11 +350,19 @@ class RunSessionPanel(QWidget):
         elif not self._busy:
             self.elapsed_task_label.setText("任务 —")
 
-        if self._step_running and self._step_t0 is not None and self._busy:
-            name = self._step_name or "…"
-            self.elapsed_step_label.setText(
-                f"节点 {name} {_format_elapsed(time.monotonic() - self._step_t0)}"
-            )
+        if self._running_steps and self._busy:
+            parts: list[str] = []
+            tips: list[str] = []
+            for name, info in self._running_steps.items():
+                short = name.split(" / ")[-1] or name
+                started = float(info["t0"])
+                elapsed = _format_elapsed(time.monotonic() - started)
+                pct = _progress_pct(str(info.get("progress") or ""))
+                parts.append(f"{short} {pct} {elapsed}".replace("  ", " "))
+                detail = str(info.get("progress") or "").strip()
+                tips.append(f"{name} {elapsed}" + (f"\n{detail}" if detail else ""))
+            self.elapsed_step_label.setText("节点 " + " | ".join(parts))
+            self.elapsed_step_label.setToolTip("\n\n".join(tips))
         elif self._step_elapsed_final:
             self.elapsed_step_label.setText(f"节点 {self._step_elapsed_final}")
         elif self._step_name and not self._step_running:
@@ -343,9 +376,15 @@ class RunSessionPanel(QWidget):
         msg = str(event.get("message") or "")
         if not step:
             return
+        if cat == "progress" and step in self._running_steps:
+            self._running_steps[step]["progress"] = msg
+            self._refresh_elapsed()
+            return
         if cat == "exec" or (cat == "node" and "执行中" in msg):
+            now = time.monotonic()
+            self._running_steps[step] = {"t0": now, "progress": ""}
             self._step_name = step
-            self._step_t0 = time.monotonic()
+            self._step_t0 = now
             self._step_running = True
             self._refresh_elapsed()
             return
@@ -354,10 +393,15 @@ class RunSessionPanel(QWidget):
             or msg.startswith("失败")
             or "跳过" in msg
         ):
-            if self._step_running and self._step_t0 is not None:
-                elapsed = _format_elapsed(time.monotonic() - self._step_t0)
+            info = self._running_steps.pop(step, None)
+            if info is not None:
+                elapsed = _format_elapsed(time.monotonic() - float(info["t0"]))
                 self._step_elapsed_final = f"{step} {elapsed}"
-            self._step_running = False
+            self._step_running = bool(self._running_steps)
+            if self._running_steps:
+                name, left = next(reversed(self._running_steps.items()))
+                self._step_name = name
+                self._step_t0 = float(left["t0"])
             self._refresh_elapsed()
 
     def _cancel_run(self) -> None:
@@ -406,6 +450,7 @@ class RunSessionPanel(QWidget):
         self._step_t0 = None
         self._step_name = ""
         self._step_running = False
+        self._running_steps = {}
         self._task_elapsed_final = ""
         self._step_elapsed_final = ""
         self._set_busy(False)
@@ -496,7 +541,7 @@ class RunSessionPanel(QWidget):
             return
         for event in self._tail.read_new():
             self._note_step_from_event(event)
-            self.output.append_event(event)
+            self.output.append_event(event, live=True)
 
     def _on_worker_finished(self, ok: bool, message: str) -> None:
         self._poll_timeline()
@@ -511,11 +556,14 @@ class RunSessionPanel(QWidget):
             self._task_elapsed_final = _format_elapsed(
                 time.monotonic() - self._task_t0
             )
-        if self._step_running and self._step_t0 is not None:
-            self._step_elapsed_final = (
-                f"{self._step_name or '…'} "
-                f"{_format_elapsed(time.monotonic() - self._step_t0)}"
-            )
+        if self._running_steps:
+            bits = []
+            for name, info in self._running_steps.items():
+                bits.append(
+                    f"{name} {_format_elapsed(time.monotonic() - float(info['t0']))}"
+                )
+            self._step_elapsed_final = " | ".join(bits)
+            self._running_steps = {}
             self._step_running = False
         kind = "ok" if ok else ("warn" if cancelled else "fail")
         if ok:
@@ -665,6 +713,16 @@ class RunPage(QWidget):
         layout.addWidget(self.tabs, 1)
 
         self._add_tab(with_default_sample=True)
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self.refresh_all_targets()
+
+    def refresh_all_targets(self) -> None:
+        for index in range(self.tabs.count()):
+            panel = self.tabs.widget(index)
+            if isinstance(panel, RunSessionPanel):
+                panel.refresh_targets()
 
     def _add_tab(self, *, with_default_sample: bool = False) -> None:
         panel = RunSessionPanel(

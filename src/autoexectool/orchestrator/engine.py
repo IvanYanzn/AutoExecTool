@@ -26,6 +26,7 @@ from autoexectool.logging.setup import get_logger
 from autoexectool.orchestrator.groups import expand_playbook_groups
 from autoexectool.orchestrator.host_lock import GLOBAL_HOST_LOCKS
 from autoexectool.orchestrator.includes import expand_playbook_includes
+from autoexectool.orchestrator.live_log import LiveStepLog
 from autoexectool.orchestrator.masking import mask_secrets
 from autoexectool.orchestrator.schedule import compute_wait_seconds
 from autoexectool.orchestrator.session_store import SessionStore
@@ -35,6 +36,16 @@ from autoexectool.orchestrator.timeline import (
     TimelineWriter,
     preview_text,
     summarize_exec,
+)
+from autoexectool.orchestrator.transfer_watch import (
+    ScpTransfer,
+    current_transfer_bytes,
+    format_progress,
+    inspect_local_payload,
+    is_tree_source,
+    parse_scp_transfer,
+    should_log_progress,
+    transfer_total_bytes,
 )
 from autoexectool.runtime_paths import playbooks_dir, templates_dir
 from autoexectool.storage.paths import DataPaths
@@ -147,14 +158,16 @@ class Orchestrator:
             return
         for remote in conns.remotes():
             if remote is not None and isinstance(remote.handle, dict):
-                proc = remote.handle.get("proc")
-                if proc is not None:
-                    try:
-                        from autoexectool.connectors.local import _kill_process_tree
+                try:
+                    from autoexectool.connectors.local import (
+                        _kill_process_tree,
+                        running_local_procs,
+                    )
 
+                    for proc in running_local_procs(remote):
                         _kill_process_tree(proc)
-                    except Exception:  # noqa: BLE001
-                        logger.exception("kill local process on cancel failed")
+                except Exception:  # noqa: BLE001
+                    logger.exception("kill local process on cancel failed")
 
     def dry_run(
         self,
@@ -182,10 +195,15 @@ class Orchestrator:
                     step, default_host=host, default_cred=credential, variables=vars_map
                 )
                 self._apply_host_vars(vars_map, step_host)
-                params = render_params(step.params, vars_map)
+                params = self._render_step_params(step, vars_map)
                 self._check_os(step_host, step.action)
                 where = f"@{step_host.name}"
-                plan.append(f"  - [{step.id}] {where} {step.action} {params}")
+                extra = ""
+                if step.parallel_group:
+                    extra += f" 并行组={step.parallel_group}"
+                if step.lane:
+                    extra += f" 并行路={step.lane}"
+                plan.append(f"  - [{step.id}] {where} {step.action}{extra} {params}")
                 handler = self.actions.get(step.action)
                 handler.validate(params)
         return plan
@@ -396,58 +414,34 @@ class Orchestrator:
                                 "跳过",
                                 level="warn",
                                 stage=stage.name,
-                                step=step.id,
+                                step=self._node_label(step),
                                 action=step.action,
                             )
                             continue
                     pending.append(step)
 
                 batches = self._batch_steps(pending, force_parallel=stage.parallel)
+                last_child_stage = ""
                 for batch in batches:
                     if cancel.is_set():
                         runtime.status = ExecutionStatus.CANCELLED
                         raise AppError(ErrorCode.CANCELLED)
-                    if len(batch) == 1:
-                        self._execute_step(
-                            batch[0],
-                            default_host=host,
-                            default_cred=credential,
-                            conns=conns,
-                            runtime=runtime,
-                            log_dir=log_dir,
-                            timeline=timeline,
-                            stage_name=stage.name,
-                            dry_run=dry_run,
-                            cancel=cancel,
-                            on_step=on_step,
-                        )
-                    else:
-                        errors: list[Exception] = []
-
-                        def _run(step: StepSpec) -> None:
-                            try:
-                                self._execute_step(
-                                    step,
-                                    default_host=host,
-                                    default_cred=credential,
-                                    conns=conns,
-                                    runtime=runtime,
-                                    log_dir=log_dir,
-                                    timeline=timeline,
-                                    stage_name=stage.name,
-                                    dry_run=dry_run,
-                                    cancel=cancel,
-                                    on_step=on_step,
-                                )
-                            except Exception as exc:  # noqa: BLE001
-                                errors.append(exc)
-
-                        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                            list(pool.map(_run, batch))
-                        if errors:
-                            runtime.status = ExecutionStatus.FAILED
-                            runtime.summary = str(errors[0])
-                            raise errors[0]
+                    self._execute_batch(
+                        batch,
+                        default_host=host,
+                        default_cred=credential,
+                        conns=conns,
+                        runtime=runtime,
+                        log_dir=log_dir,
+                        timeline=timeline,
+                        stage_name=stage.name,
+                        dry_run=dry_run,
+                        cancel=cancel,
+                        on_step=on_step,
+                        last_child_stage=last_child_stage,
+                    )
+                    last_seen = batch[-1].child_stage
+                    last_child_stage = last_seen or ""
 
                 timeline.emit(
                     "stage",
@@ -522,6 +516,105 @@ class Orchestrator:
             self._persist_runtime(runtime, dry_run=dry_run)
         return session_id
 
+    def _render_step_params(
+        self,
+        step: StepSpec,
+        variables: dict[str, Any],
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged = dict(variables)
+        if step.scope_vars:
+            merged.update(step.scope_vars)
+        return render_params(params if params is not None else step.params, merged)
+
+    @staticmethod
+    def _split_lanes(steps: list[StepSpec]) -> list[list[StepSpec]]:
+        """同一 parallel_group 内按 lane 分路。无 lane 的步骤各自成路（保持原有全并行）。"""
+        if steps and all(not step.lane for step in steps):
+            return [[step] for step in steps]
+        lanes: dict[str, list[StepSpec]] = {}
+        order: list[str] = []
+        for index, step in enumerate(steps):
+            key = step.lane or f"__step_{index}"
+            if key not in lanes:
+                lanes[key] = []
+                order.append(key)
+            lanes[key].append(step)
+        return [lanes[key] for key in order]
+
+    def _execute_batch(
+        self,
+        steps: list[StepSpec],
+        *,
+        default_host: Host,
+        default_cred: Credential | None,
+        conns: _SessionConnections,
+        runtime: SessionRuntime,
+        log_dir: Path,
+        timeline: TimelineWriter,
+        stage_name: str,
+        dry_run: bool,
+        cancel: threading.Event,
+        on_step: Callable[[StepRuntime], None] | None,
+        last_child_stage: str = "",
+    ) -> None:
+        lanes = self._split_lanes(steps)
+        if len(steps) > 1 and any(step.lane for step in steps):
+            names = "、".join(lane[0].lane or lane[0].id for lane in lanes)
+            timeline.emit(
+                "stage",
+                f"并行 {len(lanes)} 路：{names}（每路内部按顺序执行）",
+                level="info",
+                stage=stage_name,
+            )
+
+        errors: list[Exception] = []
+
+        def _run_lane(lane_steps: list[StepSpec]) -> None:
+            seen = last_child_stage if len(lanes) == 1 else ""
+            try:
+                for step in lane_steps:
+                    if cancel.is_set():
+                        raise AppError(ErrorCode.CANCELLED)
+                    child_stage = step.child_stage
+                    if child_stage and child_stage != seen:
+                        timeline.emit(
+                            "stage",
+                            f"进入子阶段「{child_stage}」",
+                            level="info",
+                            stage=stage_name,
+                            step=self._node_label(step),
+                        )
+                        seen = child_stage
+                    self._execute_step(
+                        step,
+                        default_host=default_host,
+                        default_cred=default_cred,
+                        conns=conns,
+                        runtime=runtime,
+                        log_dir=log_dir,
+                        timeline=timeline,
+                        stage_name=stage_name,
+                        dry_run=dry_run,
+                        cancel=cancel,
+                        on_step=on_step,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        if len(lanes) == 1:
+            _run_lane(lanes[0])
+        else:
+            with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+                list(pool.map(_run_lane, lanes))
+        if errors:
+            runtime.status = ExecutionStatus.FAILED
+            runtime.summary = str(errors[0])
+            first = errors[0]
+            if isinstance(first, AppError):
+                raise first
+            raise first
+
     def _execute_step(
         self,
         step: StepSpec,
@@ -559,12 +652,13 @@ class Orchestrator:
             runtime.steps.append(step_rt)
 
         host_label = f"{step_host.name} ({step_host.protocol.value})"
+        node = self._node_label(step)
         timeline.emit(
             "node",
             f"就绪 → {host_label}",
             level="info",
             stage=stage_name,
-            step=step.id,
+            step=node,
             action=step.action,
             data={
                 "host_id": step_host.id,
@@ -587,7 +681,7 @@ class Orchestrator:
                     reason,
                     level="warn",
                     stage=stage_name,
-                    step=step.id,
+                    step=node,
                     action=step.action,
                 )
                 self._persist_runtime(runtime, dry_run=dry_run)
@@ -600,7 +694,7 @@ class Orchestrator:
                     reason,
                     level="warn",
                     stage=stage_name,
-                    step=step.id,
+                    step=node,
                     action=step.action,
                 )
                 if on_step:
@@ -610,8 +704,8 @@ class Orchestrator:
 
         self._check_os(step_host, step.action)
         handler = self.actions.get(step.action)
-        params = render_params(step.params, runtime.variables)
-        params = render_params(params, runtime.variables)
+        params = self._render_step_params(step, runtime.variables)
+        params = self._render_step_params(step, runtime.variables, params)
         handler.validate(params)
 
         if step.timeout_sec is not None and params.get("timeout") is None:
@@ -623,7 +717,7 @@ class Orchestrator:
             f"[{host_label}] {exec_summary}",
             level="info",
             stage=stage_name,
-            step=step.id,
+            step=node,
             action=step.action,
             data={"host_id": step_host.id, "host_name": step_host.name},
         )
@@ -644,8 +738,60 @@ class Orchestrator:
                 f"步骤使用主机：{host_label} / {step_host.address}",
                 level="info",
                 stage=stage_name,
-                step=step.id,
+                step=node,
                 action=step.action,
+            )
+
+        def _emit_live(stream: str, text: str) -> None:
+            timeline.emit(
+                "output",
+                text,
+                level="info",
+                stage=stage_name,
+                step=node,
+                action=step.action,
+                data={"stream": stream, "live": True},
+            )
+
+        live = LiveStepLog(_emit_live)
+        progress_state = {"t": 0.0, "pct": -1, "bytes": -1, "text": ""}
+
+        def _on_progress(info: dict[str, Any]) -> None:
+            live.touch()
+            phase = str(info.get("phase") or "")
+            now = time.monotonic()
+            total = int(info.get("total") or 0)
+            done = int(info.get("bytes") or 0)
+            pct = (done * 100 // total) if total > 0 else -1
+            text = format_progress(info)
+            progress_state["text"] = text
+            if not should_log_progress(
+                phase=phase,
+                now=now,
+                last_t=float(progress_state["t"]),
+                pct=pct,
+                last_pct=int(progress_state["pct"]),
+                done=done,
+                last_done=int(progress_state["bytes"]),
+                total=total,
+            ):
+                return
+            progress_state["t"] = now
+            progress_state["pct"] = pct
+            progress_state["bytes"] = done
+            timeline.emit(
+                "progress",
+                text,
+                level="info",
+                stage=stage_name,
+                step=node,
+                action=step.action,
+                data={
+                    "kind": info.get("kind"),
+                    "bytes": done,
+                    "total": total,
+                    "phase": phase,
+                },
             )
 
         ctx = ExecutionContext(
@@ -655,6 +801,8 @@ class Orchestrator:
             variables=runtime.variables,
             dry_run=dry_run,
             cancel=cancel,
+            on_output=None if dry_run else live.on_output,
+            on_progress=None if dry_run else _on_progress,
         )
 
         step_rt.status = StepStatus.RUNNING
@@ -664,44 +812,76 @@ class Orchestrator:
             f"执行中… → {host_label}",
             level="warn",
             stage=stage_name,
-            step=step.id,
+            step=node,
             action=step.action,
         )
         if on_step:
             on_step(step_rt)
         self._persist_runtime(runtime, dry_run=dry_run)
 
+        stop_watch = threading.Event()
+        watchers: list[threading.Thread] = []
+        step_t0 = time.monotonic()
+        if not dry_run:
+            watchers.append(
+                self._start_heartbeat(
+                    stop_watch,
+                    live,
+                    step_t0,
+                    timeline=timeline,
+                    stage_name=stage_name,
+                    node=node,
+                    action=step.action,
+                    progress_state=progress_state,
+                )
+            )
+            scp = parse_scp_transfer(str(params.get("command") or ""))
+            if scp is not None and step.action in ("cmd.exec", "shell.exec", "powershell.exec"):
+                watchers.append(
+                    self._start_scp_watch(
+                        scp,
+                        stop_watch,
+                        on_progress=_on_progress,
+                    )
+                )
+
         attempts = max(1, step.retries + 1)
         last_error: Exception | None = None
         result = None
-        for attempt in range(attempts):
-            if cancel.is_set():
-                raise AppError(ErrorCode.CANCELLED)
-            if attempt > 0:
-                timeline.emit(
-                    "meta",
-                    f"重试第 {attempt + 1}/{attempts} 次",
-                    level="warn",
-                    stage=stage_name,
-                    step=step.id,
-                    action=step.action,
-                )
-            try:
-                result = handler.execute(ctx, params)
-                ok = evaluate_success(result, step.success_when)
-                if ok:
-                    result.success = True
-                    break
-                result.success = False
-                last_error = AppError(
-                    ErrorCode.STEP_FAILED,
-                    result.message or "成功条件未满足",
-                    detail=mask_secrets(result.stderr or result.stdout),
-                )
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-            if attempt < attempts - 1:
-                time.sleep(step.retry_interval_sec)
+        try:
+            for attempt in range(attempts):
+                if cancel.is_set():
+                    raise AppError(ErrorCode.CANCELLED)
+                if attempt > 0:
+                    timeline.emit(
+                        "meta",
+                        f"重试第 {attempt + 1}/{attempts} 次",
+                        level="warn",
+                        stage=stage_name,
+                        step=node,
+                        action=step.action,
+                    )
+                try:
+                    result = handler.execute(ctx, params)
+                    ok = evaluate_success(result, step.success_when)
+                    if ok:
+                        result.success = True
+                        break
+                    result.success = False
+                    last_error = AppError(
+                        ErrorCode.STEP_FAILED,
+                        result.message or "成功条件未满足",
+                        detail=mask_secrets(result.stderr or result.stdout),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                if attempt < attempts - 1:
+                    time.sleep(step.retry_interval_sec)
+        finally:
+            stop_watch.set()
+            live.flush(force=True)
+            for th in watchers:
+                th.join(timeout=40)
 
         out_path = log_dir / f"{step.id}.out"
         err_path = log_dir / f"{step.id}.err"
@@ -715,9 +895,10 @@ class Orchestrator:
             step_rt.exit_code = result.exit_code
             step_rt.message = mask_secrets(result.message)
             if result.outputs:
-                for k, v in result.outputs.items():
-                    runtime.variables[f"steps.{step.id}.{k}"] = v
-                    runtime.variables[k] = v
+                with self._runtime_lock:
+                    for k, v in result.outputs.items():
+                        runtime.variables[f"steps.{step.id}.{k}"] = v
+                        runtime.variables[k] = v
 
             ret_level = "ok" if result.success else "fail"
             timeline.emit(
@@ -725,7 +906,7 @@ class Orchestrator:
                 f"exit_code={result.exit_code} | {step_rt.message}",
                 level=ret_level,
                 stage=stage_name,
-                step=step.id,
+                step=node,
                 action=step.action,
                 data={
                     "exit_code": result.exit_code,
@@ -733,28 +914,30 @@ class Orchestrator:
                     "host_id": step_host.id,
                 },
             )
-            out_preview = preview_text(stdout_masked)
-            if out_preview:
-                timeline.emit(
-                    "output",
-                    out_preview,
-                    level=ret_level,
-                    stage=stage_name,
-                    step=step.id,
-                    action=step.action,
-                    data={"stream": "stdout", "path": str(out_path)},
-                )
-            err_preview = preview_text(stderr_masked)
-            if err_preview:
-                timeline.emit(
-                    "output",
-                    err_preview,
-                    level="fail" if not result.success else "warn",
-                    stage=stage_name,
-                    step=step.id,
-                    action=step.action,
-                    data={"stream": "stderr", "path": str(err_path)},
-                )
+            # 执行中已流式写出的内容不再整段重复；WinRM 等无法流式的连接器仍在结束时预览
+            if not live.streamed:
+                out_preview = preview_text(stdout_masked)
+                if out_preview:
+                    timeline.emit(
+                        "output",
+                        out_preview,
+                        level=ret_level,
+                        stage=stage_name,
+                        step=node,
+                        action=step.action,
+                        data={"stream": "stdout", "path": str(out_path)},
+                    )
+                err_preview = preview_text(stderr_masked)
+                if err_preview:
+                    timeline.emit(
+                        "output",
+                        err_preview,
+                        level="fail" if not result.success else "warn",
+                        stage=stage_name,
+                        step=node,
+                        action=step.action,
+                        data={"stream": "stderr", "path": str(err_path)},
+                    )
 
             if result.success:
                 step_rt.status = StepStatus.SUCCEEDED
@@ -769,7 +952,7 @@ class Orchestrator:
                     f"失败：{step_rt.message}｜耗时 {self._format_duration(dur)}",
                     level="fail",
                     stage=stage_name,
-                    step=step.id,
+                    step=node,
                     action=step.action,
                     data={"duration_sec": dur, "host_id": step_host.id},
                 )
@@ -786,7 +969,7 @@ class Orchestrator:
                 f"{step_rt.message}｜耗时 {self._format_duration(dur)}",
                 level="fail",
                 stage=stage_name,
-                step=step.id,
+                step=node,
                 action=step.action,
                 data={"duration_sec": dur},
             )
@@ -800,7 +983,7 @@ class Orchestrator:
             f"成功 → {host_label}｜耗时 {self._format_duration(dur)}",
             level="ok",
             stage=stage_name,
-            step=step.id,
+            step=node,
             action=step.action,
             data={
                 "duration_sec": dur,
@@ -811,6 +994,129 @@ class Orchestrator:
         if on_step:
             on_step(step_rt)
         self._persist_runtime(runtime, dry_run=dry_run)
+
+    @staticmethod
+    def _node_label(step: StepSpec) -> str:
+        return (step.display_path or step.id).strip() or step.id
+
+    def _start_heartbeat(
+        self,
+        stop: threading.Event,
+        live: LiveStepLog,
+        started: float,
+        *,
+        timeline: TimelineWriter,
+        stage_name: str,
+        node: str,
+        action: str,
+        progress_state: dict[str, Any] | None = None,
+    ) -> threading.Thread:
+        def _run() -> None:
+            last_emit = started
+            while not stop.wait(5):
+                now = time.monotonic()
+                if now - live.last_activity < 20:
+                    continue
+                if now - last_emit < 30:
+                    continue
+                elapsed = self._format_duration(now - started)
+                detail = ""
+                if progress_state is not None:
+                    detail = str(progress_state.get("text") or "")
+                message = (
+                    f"{detail}，已用 {elapsed}"
+                    if detail
+                    else f"仍在执行，已用 {elapsed}"
+                )
+                timeline.emit(
+                    "progress",
+                    message,
+                    level="info",
+                    stage=stage_name,
+                    step=node,
+                    action=action,
+                    data={"heartbeat": True},
+                )
+                last_emit = now
+
+        th = threading.Thread(target=_run, name="step-heartbeat", daemon=True)
+        th.start()
+        return th
+
+    def _start_scp_watch(
+        self,
+        transfer: ScpTransfer,
+        stop: threading.Event,
+        *,
+        on_progress: Callable[[dict[str, Any]], None],
+    ) -> threading.Thread:
+        def _run() -> None:
+            tree = transfer.kind == "upload" and is_tree_source(transfer.local)
+            file_count = 0
+            if tree:
+                file_count, total = inspect_local_payload(transfer.local)
+            else:
+                total = transfer_total_bytes(transfer)
+            on_progress(
+                {
+                    "kind": transfer.kind,
+                    "phase": "start",
+                    "local": transfer.local,
+                    "remote": transfer.remote,
+                    "bytes": 0,
+                    "total": total,
+                    "file_count": file_count,
+                }
+            )
+            # 目录/通配上传的目标是远端目录，不能拿目录自身大小当传输进度
+            if tree:
+                stop.wait()
+                return
+            last_bytes = 0
+            last_t = time.monotonic()
+            while not stop.wait(2):
+                current = current_transfer_bytes(transfer)
+                if current is None:
+                    continue
+                now = time.monotonic()
+                dt = max(0.001, now - last_t)
+                speed = max(0.0, (current - last_bytes) / dt)
+                last_bytes = current
+                last_t = now
+                if total <= 0 and transfer.kind == "download":
+                    total_now = transfer_total_bytes(transfer)
+                    if total_now > 0:
+                        total = total_now
+                on_progress(
+                    {
+                        "kind": transfer.kind,
+                        "local": transfer.local,
+                        "remote": transfer.remote,
+                        "bytes": current,
+                        "total": total,
+                        "speed": speed,
+                    }
+                )
+            current = current_transfer_bytes(transfer)
+            if current is None:
+                if last_bytes <= 0:
+                    return
+                current = last_bytes
+            finished = total > 0 and current >= total
+            on_progress(
+                {
+                    "kind": transfer.kind,
+                    "phase": "done" if finished else "",
+                    "local": transfer.local,
+                    "remote": transfer.remote,
+                    "bytes": total if finished else current,
+                    "total": total,
+                }
+            )
+
+        th = threading.Thread(target=_run, name="scp-progress", daemon=True)
+        th.start()
+        return th
 
     def _resolve_step_target(
         self,

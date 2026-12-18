@@ -59,6 +59,8 @@ stages:
     assert len(expanded.stages[0].steps) == 1
     assert expanded.stages[0].steps[0].id == "inc.c.a"
     assert expanded.stages[0].steps[0].action == "delay"
+    assert expanded.stages[0].steps[0].display_path == "inc / c / a"
+    assert expanded.stages[0].steps[0].child_stage == "c"
     assert expanded.variables["X"] == "from_parent"
     assert expanded.variables["Y"] == "child_only"
     assert expanded.variables["Z"] == "override"

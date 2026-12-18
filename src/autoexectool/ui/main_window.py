@@ -129,3 +129,9 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         for i, b in enumerate(self.nav_buttons):
             b.setChecked(i == index)
+        if index == 1:
+            scroll = self.stack.widget(index)
+            page = scroll.widget() if isinstance(scroll, QScrollArea) else scroll
+            refresh = getattr(page, "refresh_all_targets", None)
+            if callable(refresh):
+                refresh()

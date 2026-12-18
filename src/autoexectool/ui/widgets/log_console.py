@@ -31,6 +31,7 @@ _CAT_BADGE: dict[str, str] = {
     "include": "#7C3AED",
     "node": "#475569",
     "exec": tokens.INFO,
+    "progress": "#0369A1",
     "return": "#0F766E",
     "output": "#64748B",
     "error": tokens.DANGER,
@@ -55,8 +56,12 @@ class LogConsole(QTextEdit):
         font.setStyleHint(QFont.StyleHint.Monospace)
         font.setPointSize(10)
         self.setFont(font)
+        self._blocks: list[str] = []
+        self._live_slots: dict[str, int] = {}
 
     def clear_log(self) -> None:
+        self._blocks = []
+        self._live_slots = {}
         self.clear()
 
     def append_line(self, text: str, kind: LogKind | str = "info", *, ts: str | None = None) -> None:
@@ -69,10 +74,10 @@ class LogConsole(QTextEdit):
             f'<span style="color:{color}; font-weight:{weight};">'
             f"{escape(text)}</span>"
         )
-        self.append(html)
-        self._scroll_end()
+        self._blocks.append(html)
+        self._insert_html(html)
 
-    def append_event(self, event: dict[str, Any]) -> None:
+    def append_event(self, event: dict[str, Any], *, live: bool = False) -> None:
         """按时间线事件的 cat/level 渲染（类别徽章 + 上下文 + 消息）。"""
         ts = str(event.get("ts") or datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3])
         cat = str(event.get("cat") or "meta")
@@ -121,14 +126,47 @@ class LogConsole(QTextEdit):
             f'<span style="color:{color}; font-weight:{weight};">{body}</span>'
             f"</div>"
         )
+        slot = self._live_slot(event) if live else None
+        if slot and slot in self._live_slots:
+            index = self._live_slots[slot]
+            if 0 <= index < len(self._blocks):
+                self._blocks[index] = html
+                self._rerender()
+                return
+        self._blocks.append(html)
+        if slot:
+            self._live_slots[slot] = len(self._blocks) - 1
+        self._insert_html(html)
+
+    def append_blank(self) -> None:
+        self._blocks.append("")
+        self.append("")
+
+    def _live_slot(self, event: dict[str, Any]) -> str | None:
+        if str(event.get("cat") or "") != "progress":
+            return None
+        step = str(event.get("step") or "").strip()
+        if not step:
+            return None
+        return step
+
+    def _insert_html(self, html: str) -> None:
         cursor = self.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.setTextCursor(cursor)
         self.insertHtml(html + "<br/>")
         self._scroll_end()
 
-    def append_blank(self) -> None:
-        self.append("")
+    def _rerender(self) -> None:
+        at_end = self._at_bottom()
+        body = "<br/>".join(block for block in self._blocks if block)
+        self.setHtml(body)
+        if at_end:
+            self._scroll_end()
+
+    def _at_bottom(self) -> bool:
+        bar = self.verticalScrollBar()
+        return bar.maximum() - bar.value() <= 24
 
     def _scroll_end(self) -> None:
         cursor = self.textCursor()

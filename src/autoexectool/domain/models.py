@@ -69,6 +69,14 @@ class StepSpec:
     use_playbook: str | None = None
     # 引用子流程时的变量覆盖（优先级最高）
     playbook_vars: dict[str, Any] = field(default_factory=dict)
+    # 展开后的可读层级，例如「deploy / 上传并备份覆盖 JAR / scp_upload_jar」
+    display_path: str = ""
+    # 子流程阶段名，用于执行日志里标出子阶段
+    child_stage: str = ""
+    # 同一 parallel_group 内，同一 lane 的步骤串行，不同 lane 并行
+    lane: str = ""
+    # 引用展开时冻结的变量，避免兄弟子流程同名变量互相覆盖
+    scope_vars: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

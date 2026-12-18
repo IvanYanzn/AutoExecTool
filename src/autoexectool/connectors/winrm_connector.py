@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from pathlib import Path
 
 from autoexectool.connectors.base import ExecResult, RemoteSession
@@ -54,7 +55,9 @@ class WinRmConnector:
         command: str,
         timeout: float | None = None,
         cancel=None,
+        on_output: Callable[[str, str], None] | None = None,
     ) -> ExecResult:
+        _ = on_output
         _ = timeout
         _ = cancel
         winrm_session = session.handle
@@ -66,8 +69,15 @@ class WinRmConnector:
         stderr = result.std_err.decode("utf-8", errors="replace") if result.std_err else ""
         return ExecResult(exit_code=int(result.status_code), stdout=stdout, stderr=stderr)
 
-    def upload(self, session: RemoteSession, local: Path, remote: str) -> None:
+    def upload(
+        self,
+        session: RemoteSession,
+        local: Path,
+        remote: str,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         data = local.read_bytes()
+        total = len(data)
         # 分块写入，避免超大单命令
         chunk_size = 24_000
         remote_ps = remote.replace("'", "''")
@@ -92,8 +102,24 @@ class WinRmConnector:
             result = self.exec(session, append)
             if result.exit_code != 0:
                 raise AppError(ErrorCode.STEP_FAILED, "WinRM 上传失败", detail=result.stderr)
+            if on_progress is not None:
+                try:
+                    on_progress(min(total, i + len(chunk)), total)
+                except Exception:  # noqa: BLE001
+                    pass
+        if on_progress is not None and total == 0:
+            try:
+                on_progress(0, 0)
+            except Exception:  # noqa: BLE001
+                pass
 
-    def download(self, session: RemoteSession, remote: str, local: Path) -> None:
+    def download(
+        self,
+        session: RemoteSession,
+        remote: str,
+        local: Path,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         remote_ps = remote.replace("'", "''")
         # 读取为 base64
         ps = (
@@ -105,7 +131,13 @@ class WinRmConnector:
             raise AppError(ErrorCode.STEP_FAILED, "WinRM 下载失败", detail=result.stderr)
         raw = "".join(result.stdout.split())
         local.parent.mkdir(parents=True, exist_ok=True)
-        local.write_bytes(base64.b64decode(raw))
+        payload = base64.b64decode(raw)
+        local.write_bytes(payload)
+        if on_progress is not None:
+            try:
+                on_progress(len(payload), len(payload))
+            except Exception:  # noqa: BLE001
+                pass
 
     def disconnect(self, session: RemoteSession) -> None:
         return None

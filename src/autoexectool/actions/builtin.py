@@ -23,7 +23,11 @@ def _connector_exec(
 ):
     """调用连接器执行；透传 cancel，便于中止阻塞中的本地进程。"""
     return ctx.connector.exec(
-        ctx.session, command, timeout=timeout, cancel=ctx.cancel
+        ctx.session,
+        command,
+        timeout=timeout,
+        cancel=ctx.cancel,
+        on_output=ctx.on_output,
     )
 
 
@@ -143,7 +147,43 @@ class FileUploadAction:
             return ActionResult(success=True, message=f"[dry-run] upload {local} -> {remote}")
         if not local.exists():
             raise AppError(ErrorCode.VALIDATION_ERROR, f"本地文件不存在：{local}")
-        ctx.connector.upload(ctx.session, local, remote)
+        total = local.stat().st_size if local.is_file() else 0
+        if ctx.on_progress:
+            ctx.on_progress(
+                {
+                    "kind": "upload",
+                    "phase": "start",
+                    "local": str(local),
+                    "remote": remote,
+                    "bytes": 0,
+                    "total": total,
+                }
+            )
+
+        def _progress(done: int, size: int) -> None:
+            if ctx.on_progress:
+                ctx.on_progress(
+                    {
+                        "kind": "upload",
+                        "local": str(local),
+                        "remote": remote,
+                        "bytes": done,
+                        "total": size or total,
+                    }
+                )
+
+        ctx.connector.upload(ctx.session, local, remote, on_progress=_progress)
+        if ctx.on_progress:
+            ctx.on_progress(
+                {
+                    "kind": "upload",
+                    "phase": "done",
+                    "local": str(local),
+                    "remote": remote,
+                    "bytes": total,
+                    "total": total,
+                }
+            )
         return ActionResult(success=True, message=f"已上传到 {remote}")
 
 
@@ -160,7 +200,43 @@ class FileDownloadAction:
         local = Path(str(params["local"]))
         if ctx.dry_run:
             return ActionResult(success=True, message=f"[dry-run] download {remote} -> {local}")
-        ctx.connector.download(ctx.session, remote, local)
+        if ctx.on_progress:
+            ctx.on_progress(
+                {
+                    "kind": "download",
+                    "phase": "start",
+                    "local": str(local),
+                    "remote": remote,
+                    "bytes": 0,
+                    "total": 0,
+                }
+            )
+
+        def _progress(done: int, size: int) -> None:
+            if ctx.on_progress:
+                ctx.on_progress(
+                    {
+                        "kind": "download",
+                        "local": str(local),
+                        "remote": remote,
+                        "bytes": done,
+                        "total": size,
+                    }
+                )
+
+        ctx.connector.download(ctx.session, remote, local, on_progress=_progress)
+        done_size = local.stat().st_size if local.exists() else 0
+        if ctx.on_progress:
+            ctx.on_progress(
+                {
+                    "kind": "download",
+                    "phase": "done",
+                    "local": str(local),
+                    "remote": remote,
+                    "bytes": done_size,
+                    "total": done_size,
+                }
+            )
         return ActionResult(success=True, message=f"已下载到 {local}")
 
 
@@ -179,12 +255,43 @@ class ScriptUploadAndRunAction:
             return ActionResult(success=True, message=f"[dry-run] upload_and_run {local}")
         if not local.exists():
             raise AppError(ErrorCode.VALIDATION_ERROR, f"脚本不存在：{local}")
-        ctx.connector.upload(ctx.session, local, remote)
+        total = local.stat().st_size if local.is_file() else 0
+        if ctx.on_progress:
+            ctx.on_progress(
+                {
+                    "kind": "upload",
+                    "phase": "start",
+                    "local": str(local),
+                    "remote": remote,
+                    "bytes": 0,
+                    "total": total,
+                }
+            )
+
+        def _progress(done: int, size: int) -> None:
+            if ctx.on_progress:
+                ctx.on_progress(
+                    {
+                        "kind": "upload",
+                        "local": str(local),
+                        "remote": remote,
+                        "bytes": done,
+                        "total": size or total,
+                    }
+                )
+
+        ctx.connector.upload(ctx.session, local, remote, on_progress=_progress)
         if ctx.host.os_type.value == "windows":
             cmd = str(params.get("command") or f'powershell -NoProfile -File "{remote}"')
         else:
             cmd = str(params.get("command") or f"chmod +x '{remote}' && '{remote}'")
-        result = ctx.connector.exec(ctx.session, cmd, timeout=params.get("timeout"))
+        result = ctx.connector.exec(
+            ctx.session,
+            cmd,
+            timeout=params.get("timeout"),
+            cancel=ctx.cancel,
+            on_output=ctx.on_output,
+        )
         return ActionResult(
             success=result.exit_code == 0,
             exit_code=result.exit_code,
@@ -213,7 +320,9 @@ class ProcessWaitAction:
                 cmd = f'Get-Process -Name "{name}" -ErrorAction SilentlyContinue | Select-Object -First 1'
             else:
                 cmd = f"pgrep -f '{name}' >/dev/null"
-            result = ctx.connector.exec(ctx.session, cmd)
+            result = ctx.connector.exec(
+                ctx.session, cmd, cancel=ctx.cancel, on_output=ctx.on_output
+            )
             if ctx.host.os_type.value == "windows":
                 exists = result.exit_code == 0 and bool((result.stdout or "").strip())
             else:
@@ -335,7 +444,9 @@ class FsCopyTreeAction:
                 f"rm -rf '{dest}' && cp -a '{src}' '{dest}'; "
                 f"elif [ '{ok}' = true ]; then true; else echo missing; exit 1; fi"
             )
-        result = ctx.connector.exec(ctx.session, cmd)
+        result = ctx.connector.exec(
+            ctx.session, cmd, cancel=ctx.cancel, on_output=ctx.on_output
+        )
         return ActionResult(
             success=result.exit_code == 0,
             exit_code=result.exit_code,
@@ -402,9 +513,13 @@ class ServiceControlAction:
             # 复用 powershell 语义
             if ctx.host.protocol.value == "local":
                 wrapped = f'powershell -NoProfile -Command "{cmd}"'
-                result = ctx.connector.exec(ctx.session, wrapped)
+                result = ctx.connector.exec(
+                    ctx.session, wrapped, cancel=ctx.cancel, on_output=ctx.on_output
+                )
             else:
-                result = ctx.connector.exec(ctx.session, cmd)
+                result = ctx.connector.exec(
+                    ctx.session, cmd, cancel=ctx.cancel, on_output=ctx.on_output
+                )
         else:
             mapping = {
                 "start": f"systemctl start {service}",
@@ -415,7 +530,9 @@ class ServiceControlAction:
             cmd = mapping.get(operation)
             if not cmd:
                 raise AppError(ErrorCode.VALIDATION_ERROR, f"不支持的 operation：{operation}")
-            result = ctx.connector.exec(ctx.session, cmd)
+            result = ctx.connector.exec(
+                ctx.session, cmd, cancel=ctx.cancel, on_output=ctx.on_output
+            )
         return ActionResult(
             success=result.exit_code == 0,
             exit_code=result.exit_code,

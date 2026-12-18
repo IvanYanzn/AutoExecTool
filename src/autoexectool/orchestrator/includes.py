@@ -4,6 +4,8 @@
 - 路径：绝对路径 → 相对父流程目录 → data/config/playbooks → templates
 - 变量优先级：playbook_vars（引用步）> 父流程 variables > 子流程 variables
 - 子流程阶段按顺序展平为当前阶段内的步骤，id 前缀为「引用步id.子阶段.子步骤id」
+- 引用步带 parallel_group 时，展开步骤共用该组，并以引用步 id 为 lane：同组不同 lane 并行，lane 内串行
+- 每个展开步骤冻结当时的变量作用域，兄弟子流程的同名变量不会互相覆盖
 - 引用步的 host / schedule（仅首步）可继承到未单独指定的子步骤
 - 禁止循环引用；默认最大嵌套 8 层
 """
@@ -98,6 +100,8 @@ def expand_playbook_includes(
         getattr(playbook, "_include_trace", []) or []
     )
     merged_vars = dict(playbook.variables)
+    # 只有父流程自己声明的变量可以覆盖子流程；兄弟引用导出的同名变量不能覆盖
+    parent_keys = set(playbook.variables)
     new_stages: list[StageSpec] = []
 
     for stage in playbook.stages:
@@ -122,9 +126,11 @@ def expand_playbook_includes(
                 )
 
             child = loader(child_path)
-            # 变量：子 < 父 < 引用步覆盖
+            # 变量：子流程自身 < 父流程声明 < 引用步 playbook_vars
             child_vars = dict(child.variables)
-            child_vars.update(merged_vars)
+            for key in parent_keys:
+                if key in merged_vars:
+                    child_vars[key] = merged_vars[key]
             child_vars.update(step.playbook_vars or {})
             child.variables = child_vars
             setattr(child, "_inline_groups", getattr(child, "_inline_groups", {}) or {})
@@ -172,6 +178,11 @@ def expand_playbook_includes(
                     host = child_step.host or step.host
                     schedule = step.schedule if first else child_step.schedule
                     first = False
+                    if child_step.display_path:
+                        display_path = f"{step.id} / {child_step.display_path}"
+                    else:
+                        display_path = f"{step.id} / {st.name} / {child_step.id}"
+                    lane = step.lane or (step.id if step.parallel_group else "")
                     flat = StepSpec(
                         id=new_id,
                         action=child_step.action,
@@ -189,6 +200,10 @@ def expand_playbook_includes(
                         host=host,
                         use_playbook=None,
                         playbook_vars={},
+                        display_path=display_path,
+                        child_stage=child_step.child_stage or st.name,
+                        lane=child_step.lane or lane,
+                        scope_vars=dict(child.variables),
                     )
                     flattened.append(flat)
                     expanded.append(flat)
