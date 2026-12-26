@@ -3,12 +3,13 @@ from __future__ import annotations
 from PySide6.QtWidgets import QInputDialog, QLineEdit, QMessageBox, QWidget
 
 from autoexectool.security.crypto import MasterKeyManager
+from autoexectool.ui.notify import show_status
 
 
 def prompt_initialize_master(parent: QWidget, master_keys: MasterKeyManager) -> bool:
     """在界面内初始化主密码；成功返回 True。"""
     if master_keys.is_initialized:
-        QMessageBox.information(parent, "提示", "主密码已初始化，无需重复设置。")
+        show_status(parent, "主密码已初始化，无需重复设置。")
         return True
     pwd1, ok1 = QInputDialog.getText(
         parent,
@@ -32,7 +33,7 @@ def prompt_initialize_master(parent: QWidget, master_keys: MasterKeyManager) -> 
         return False
     try:
         master_keys.initialize(pwd1)
-        QMessageBox.information(parent, "成功", "主密码已设置，当前会话已解锁。")
+        show_status(parent, "主密码已设置，当前会话已解锁。")
         return True
     except Exception as exc:  # noqa: BLE001
         QMessageBox.critical(parent, "失败", str(exc))
@@ -51,7 +52,7 @@ def prompt_unlock_master(parent: QWidget, master_keys: MasterKeyManager) -> bool
             return False
         return prompt_initialize_master(parent, master_keys)
     if master_keys.is_unlocked:
-        QMessageBox.information(parent, "提示", "保险库已解锁。")
+        show_status(parent, "保险库已解锁。")
         return True
     text, ok = QInputDialog.getText(
         parent, "解锁", "请输入主密码：", QLineEdit.EchoMode.Password
@@ -60,7 +61,7 @@ def prompt_unlock_master(parent: QWidget, master_keys: MasterKeyManager) -> bool
         return False
     try:
         master_keys.unlock(text)
-        QMessageBox.information(parent, "成功", "主密码已解锁。")
+        show_status(parent, "主密码已解锁。")
         return True
     except Exception as exc:  # noqa: BLE001
         QMessageBox.critical(parent, "失败", str(exc))

@@ -457,6 +457,9 @@ stages:
 3. **备份策略按环境自行约定**（测试可简化；生产建议先备份再覆盖）。  
    业务 YAML 由现场维护在 `data/config/playbooks/`，产品不附带具体发版流程。
 
+4. **本机 `ssh`/`scp` 由程序补上无终端和保活**  
+   执行时会自动加上 `-o RequestTTY=no -o ServerAliveInterval=15 -o ServerAliveCountMax=4`（命令里已有同名选项则不重复）。多条发布同时跑时，各条 SSH 各自退出；连接中断大约 1 分钟内会失败返回。`SSH_OPTS` 里继续保留 `BatchMode=yes` 和 `ConnectTimeout=15` 即可。
+
 正确示例（单行远程脚本）：
 
 ```yaml

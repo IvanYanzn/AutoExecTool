@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import (
 from autoexectool import APP_NAME_EN, APP_NAME_ZH, __version__
 from autoexectool.actions.labels import protocol_label
 from autoexectool.app.container import AppContainer
+from autoexectool.ui.widgets.table import configure_table, table_item
 
 
 class HomePage(QWidget):
@@ -66,9 +66,7 @@ class HomePage(QWidget):
 
         self.action_table = QTableWidget(0, 3)
         self.action_table.setHorizontalHeaderLabels(["名称", "代码", "适用系统"])
-        self.action_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.action_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.action_table.verticalHeader().setVisible(False)
+        configure_table(self.action_table)
         layout.addWidget(self.action_table, 2)
 
         proto_title = QLabel("连接协议")
@@ -76,8 +74,7 @@ class HomePage(QWidget):
         layout.addWidget(proto_title)
         self.proto_table = QTableWidget(0, 2)
         self.proto_table.setHorizontalHeaderLabels(["名称", "代码"])
-        self.proto_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.proto_table.verticalHeader().setVisible(False)
+        configure_table(self.proto_table)
         layout.addWidget(self.proto_table, 1)
 
         self._fill_tables()
@@ -94,17 +91,15 @@ class HomePage(QWidget):
         for item in rows:
             r = self.action_table.rowCount()
             self.action_table.insertRow(r)
-            self.action_table.setItem(r, 0, QTableWidgetItem(item["name"]))
-            self.action_table.setItem(r, 1, QTableWidgetItem(item["code"]))
+            self.action_table.setItem(r, 0, table_item(item["name"]))
+            self.action_table.setItem(r, 1, table_item(item["code"]))
             self.action_table.setItem(
-                r, 2, QTableWidgetItem(os_map.get(item["os"], item["os"]))
+                r, 2, table_item(os_map.get(item["os"], item["os"]))
             )
-        self.action_table.resizeColumnsToContents()
 
         self.proto_table.setRowCount(0)
         for code in self.container.connectors.protocols():
             r = self.proto_table.rowCount()
             self.proto_table.insertRow(r)
-            self.proto_table.setItem(r, 0, QTableWidgetItem(protocol_label(code)))
-            self.proto_table.setItem(r, 1, QTableWidgetItem(code))
-        self.proto_table.resizeColumnsToContents()
+            self.proto_table.setItem(r, 0, table_item(protocol_label(code)))
+            self.proto_table.setItem(r, 1, table_item(code))

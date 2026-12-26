@@ -32,7 +32,7 @@ from autoexectool.orchestrator.serialize import playbook_to_dict
 from autoexectool.orchestrator.timeline import TimelineReader
 from autoexectool.runtime_paths import playbooks_dir, templates_dir
 from autoexectool.storage.repositories import VariableSetRepository
-from autoexectool.ui.notify import popup
+from autoexectool.ui.notify import popup, show_status
 from autoexectool.ui.widgets.log_console import LogConsole
 
 
@@ -172,8 +172,11 @@ class RunSessionPanel(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
 
         form = QFormLayout()
+        self._form = form
         self.path_label = QLabel("未选择流程文件")
         self.path_label.setObjectName("MutedLabel")
+        self.path_label.setWordWrap(True)
+        self.path_label.setToolTip("未选择流程文件")
         path_row = QHBoxLayout()
         path_row.addWidget(self.path_label, 1)
         btn_pick = QPushButton("选择 YAML…")
@@ -259,6 +262,7 @@ class RunSessionPanel(QWidget):
             if sample.exists():
                 self.playbook_path = sample
                 self.path_label.setText(str(sample))
+                self.path_label.setToolTip(str(sample))
 
         self.refresh_targets()
         self._on_mode_changed()
@@ -308,11 +312,22 @@ class RunSessionPanel(QWidget):
             if idx >= 0:
                 self.varset_combo.setCurrentIndex(idx)
 
+    def _set_form_row_visible(self, field: QWidget, visible: bool) -> None:
+        field.setVisible(visible)
+        label = self._form.labelForField(field)
+        if label is not None:
+            label.setVisible(visible)
+
     def _on_mode_changed(self) -> None:
         mode = self.target_mode.currentIndex()
-        self.host_combo.setEnabled(mode == 1 and not self._busy)
-        self.group_combo.setEnabled(mode == 2 and not self._busy)
-        self.parallel_spin.setEnabled(mode == 2 and not self._busy)
+        host_mode = mode == 1
+        group_mode = mode == 2
+        self._set_form_row_visible(self.host_combo, host_mode)
+        self._set_form_row_visible(self.group_combo, group_mode)
+        self._set_form_row_visible(self.parallel_spin, group_mode)
+        self.host_combo.setEnabled(host_mode and not self._busy)
+        self.group_combo.setEnabled(group_mode and not self._busy)
+        self.parallel_spin.setEnabled(group_mode and not self._busy)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -443,6 +458,7 @@ class RunSessionPanel(QWidget):
         self.output.clear_log()
         self.playbook_path = None
         self.path_label.setText("未选择流程文件")
+        self.path_label.setToolTip("未选择流程文件")
         self._tail = None
         self._tailed_sessions.clear()
         self._active_session_ids.clear()
@@ -471,6 +487,7 @@ class RunSessionPanel(QWidget):
         if path:
             self.playbook_path = Path(path)
             self.path_label.setText(path)
+            self.path_label.setToolTip(path)
             self.title_changed.emit()
 
     def _ensure_local_host(self) -> Host:
@@ -666,6 +683,7 @@ class RunSessionPanel(QWidget):
                         )
                     self.output.append_blank()
                 self.output.append_line("Dry-run 结束", "ok")
+                show_status(self, "Dry-run 预览完成，未实际执行。")
             except Exception as exc:  # noqa: BLE001
                 self.output.append_line(f"Dry-run 失败：{exc}", "fail")
                 QMessageBox.critical(self, "执行失败", str(exc))

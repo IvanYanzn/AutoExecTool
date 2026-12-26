@@ -90,6 +90,7 @@ class MainWindow(QMainWindow):
             btn = QPushButton(text)
             btn.setObjectName("NavButton")
             btn.setCheckable(True)
+            btn.setToolTip(text)
             nav_layout.addWidget(btn)
             self.nav_buttons.append(btn)
         nav_layout.addStretch(1)

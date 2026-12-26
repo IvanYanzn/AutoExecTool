@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from autoexectool.app.container import AppContainer
 from autoexectool.orchestrator.loader import STEP_META
 from autoexectool.runtime_paths import playbooks_dir, templates_dir
+from autoexectool.ui.notify import show_status
 from autoexectool.ui.widgets.flow_canvas import FlowCanvas
 
 
@@ -61,6 +62,8 @@ class PlaybookPage(QWidget):
         self.name_edit.editingFinished.connect(self._apply_playbook_name)
         self.path_label = QLabel("未打开文件")
         self.path_label.setObjectName("MutedLabel")
+        self.path_label.setWordWrap(True)
+        self.path_label.setToolTip("未打开文件")
         meta_row.addWidget(QLabel("流程名"))
         meta_row.addWidget(self.name_edit, 1)
         meta_row.addWidget(self.path_label, 2)
@@ -78,21 +81,21 @@ class PlaybookPage(QWidget):
         add_stage_btn.clicked.connect(self._add_stage)
         add_step_btn = QPushButton("添加步骤")
         add_step_btn.clicked.connect(lambda: self._add_step(None))
-        up_btn = QPushButton("上移")
-        up_btn.clicked.connect(lambda: self._move_step(-1))
-        down_btn = QPushButton("下移")
-        down_btn.clicked.connect(lambda: self._move_step(1))
-        del_btn = QPushButton("删除节点")
-        del_btn.clicked.connect(self._delete_step)
+        self.up_btn = QPushButton("上移")
+        self.up_btn.clicked.connect(lambda: self._move_step(-1))
+        self.down_btn = QPushButton("下移")
+        self.down_btn.clicked.connect(lambda: self._move_step(1))
+        self.del_btn = QPushButton("删除节点")
+        self.del_btn.clicked.connect(self._delete_step)
         for b in (
             load_btn,
             save_btn,
             validate_btn,
             add_stage_btn,
             add_step_btn,
-            up_btn,
-            down_btn,
-            del_btn,
+            self.up_btn,
+            self.down_btn,
+            self.del_btn,
         ):
             toolbar.addWidget(b)
         toolbar.addStretch(1)
@@ -215,11 +218,11 @@ class PlaybookPage(QWidget):
         props_scroll.setWidget(props_inner)
         props_outer.addWidget(props_scroll, 1)
 
-        apply_btn = QPushButton("应用节点")
-        apply_btn.setObjectName("PrimaryButton")
-        apply_btn.setToolTip("将右侧属性写回当前选中节点，并刷新画布 / YAML")
-        apply_btn.clicked.connect(self._apply_props)
-        props_outer.addWidget(apply_btn)
+        self.apply_btn = QPushButton("应用节点")
+        self.apply_btn.setObjectName("PrimaryButton")
+        self.apply_btn.setToolTip("将右侧属性写回当前选中节点，并刷新画布 / YAML")
+        self.apply_btn.clicked.connect(self._apply_props)
+        props_outer.addWidget(self.apply_btn)
 
         main_split.addWidget(props_wrap)
         main_split.setStretchFactor(0, 5)
@@ -251,6 +254,7 @@ class PlaybookPage(QWidget):
         self._set_props_enabled(False)
         self._on_kind_changed()
         self._refresh_canvas()
+        self._sync_step_actions()
 
     def _wire_dirty(self, widget: QWidget) -> None:
         if isinstance(widget, QLineEdit):
@@ -272,6 +276,14 @@ class PlaybookPage(QWidget):
     def _set_props_enabled(self, enabled: bool) -> None:
         for w in self._props_widgets:
             w.setEnabled(enabled)
+        self._sync_step_actions()
+
+    def _sync_step_actions(self) -> None:
+        has_step = self.canvas.selected is not None
+        self.up_btn.setEnabled(has_step)
+        self.down_btn.setEnabled(has_step)
+        self.del_btn.setEnabled(has_step)
+        self.apply_btn.setEnabled(has_step)
 
     def _parse(self) -> dict[str, Any]:
         data = yaml.safe_load(self.yaml_edit.toPlainText()) or {}
@@ -327,6 +339,7 @@ class PlaybookPage(QWidget):
             self._set_props_enabled(False)
             self.props_hint.setText("在画布中点选一个步骤进行编辑")
             self._dirty_props = False
+            self._sync_step_actions()
             return
         if self._dirty_props:
             reply = QMessageBox.question(
@@ -404,6 +417,7 @@ class PlaybookPage(QWidget):
         finally:
             self._loading_props = False
             self._dirty_props = False
+            self._sync_step_actions()
 
     def _apply_props(self, *, silent: bool = False) -> bool:
         sel = self.canvas.selected
@@ -532,6 +546,7 @@ class PlaybookPage(QWidget):
     def _move_step(self, delta: int) -> None:
         sel = self.canvas.selected
         if not sel:
+            show_status(self, "请先在画布中选中一个步骤。")
             return
         stage_idx, step_idx = sel
         try:
@@ -566,6 +581,7 @@ class PlaybookPage(QWidget):
             self.canvas.clear_selection()
             self._set_props_enabled(False)
             self.props_hint.setText("在画布中点选一个步骤进行编辑")
+            show_status(self, "已删除选中步骤。")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
@@ -588,10 +604,12 @@ class PlaybookPage(QWidget):
         finally:
             self._syncing = False
         self.path_label.setText(str(self.current_path))
+        self.path_label.setToolTip(str(self.current_path))
         self._dirty_props = False
         self.canvas.clear_selection()
         self._set_props_enabled(False)
         self._refresh_canvas()
+        show_status(self, f"已打开：{self.current_path}")
 
     def _save(self) -> None:
         default_dir = playbooks_dir()
@@ -612,7 +630,8 @@ class PlaybookPage(QWidget):
         p.write_text(self.yaml_edit.toPlainText(), encoding="utf-8")
         self.current_path = p
         self.path_label.setText(str(p))
-        QMessageBox.information(self, "成功", f"已保存：{p}")
+        self.path_label.setToolTip(str(p))
+        show_status(self, f"已保存：{p}")
 
     def _validate(self) -> None:
         from autoexectool.orchestrator.loader import parse_playbook_dict

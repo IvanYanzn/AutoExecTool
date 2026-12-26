@@ -249,12 +249,13 @@ def probe_remote_size(transfer: ScpTransfer, *, timeout: float = 30) -> int | No
     到部分主机的 ssh 握手本身就要十几秒，超时过短会一直读不到大小。
     """
     remote_cmd = remote_size_command(transfer.remote_path)
-    args = ["ssh", *transfer.ssh_args, transfer.remote_target, remote_cmd]
     try:
-        from autoexectool.connectors.local import no_window_kwargs
+        from autoexectool.connectors.local import harden_ssh_argv, no_window_kwargs
 
+        args = harden_ssh_argv(["ssh", *transfer.ssh_args, transfer.remote_target, remote_cmd])
         proc = subprocess.run(
             args,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",

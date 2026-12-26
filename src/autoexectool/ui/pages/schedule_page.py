@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from croniter import croniter
-from PySide6.QtCore import QDateTime, QTime, Qt
+from PySide6.QtCore import QDate, Qt, QTime
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDateTimeEdit,
+    QDateEdit,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QTableWidget,
-    QTableWidgetItem,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -29,6 +28,8 @@ from PySide6.QtWidgets import (
 from autoexectool.app.container import AppContainer
 from autoexectool.application.host_service import HostService
 from autoexectool.runtime_paths import playbooks_dir, templates_dir
+from autoexectool.ui.notify import show_status
+from autoexectool.ui.widgets.table import configure_table, table_item
 
 _WEEKDAY_LABELS = [
     ("周日", 0),
@@ -42,33 +43,38 @@ _WEEKDAY_LABELS = [
 
 
 def default_once_at() -> datetime:
-    """默认：今天本地 17:30；若已过则改为明天 17:30。"""
+    """默认：今天本地 18:00:00。即使这个时刻已过，也保持当天，不自动跳到明天。"""
     now = datetime.now().astimezone()
-    target = now.replace(hour=17, minute=30, second=0, microsecond=0)
-    if target <= now:
-        target = target + timedelta(days=1)
-    return target
+    return now.replace(hour=18, minute=0, second=0, microsecond=0)
 
 
 def _local_tz():
     return datetime.now().astimezone().tzinfo
 
 
-def _qdt_from_local(dt: datetime) -> QDateTime:
-    """QDateTimeEdit 只用「本地墙钟」naive，避免 Qt 再做时区换算。"""
-    if dt.tzinfo is not None:
-        dt = dt.astimezone().replace(tzinfo=None)
-    return QDateTime(dt)
+def _set_date_edit(edit: QDateEdit, dt: datetime) -> None:
+    local = dt.astimezone() if dt.tzinfo is not None else dt.replace(tzinfo=_local_tz())
+    edit.setDate(QDate(local.year, local.month, local.day))
 
 
-def _local_from_qdt(qdt: QDateTime) -> datetime:
-    """控件时间 → 带本地 tz 的 datetime。"""
-    py = qdt.toPython()
-    if not isinstance(py, datetime):
-        raise ValueError("无效的执行时间")
-    if py.tzinfo is None:
-        return py.replace(tzinfo=_local_tz())
-    return py.astimezone()
+def _set_time_edit(edit: QTimeEdit, dt: datetime) -> None:
+    local = dt.astimezone() if dt.tzinfo is not None else dt.replace(tzinfo=_local_tz())
+    edit.setTime(QTime(local.hour, local.minute, local.second))
+
+
+def _local_from_date_time(date_edit: QDateEdit, time_edit: QTimeEdit) -> datetime:
+    """日期和时间分开取，改时间不会带动日期。"""
+    date = date_edit.date()
+    time = time_edit.time()
+    return datetime(
+        date.year(),
+        date.month(),
+        date.day(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+        tzinfo=_local_tz(),
+    )
 
 
 def _local_from_db(dt: datetime) -> datetime:
@@ -130,7 +136,7 @@ def detect_freq_from_cron(expr: str) -> tuple[str, dict]:
 class SchedulePage(QWidget):
     """流程级调度：仅一次 / 间隔 / 频率预设 / 自定义 Cron。"""
 
-    DEFAULT_CRON = "30 17 * * *"
+    DEFAULT_CRON = "0 18 * * *"
 
     def __init__(self, container: AppContainer) -> None:
         super().__init__()
@@ -163,6 +169,7 @@ class SchedulePage(QWidget):
         self._form = form
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("例如 nightly-deploy")
+        self.name_edit.returnPressed.connect(self._save)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("仅一次（到点执行后停用）", "once")
@@ -173,13 +180,24 @@ class SchedulePage(QWidget):
         self.mode_combo.addItem("自定义 Cron", "cron")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
-        # 仅一次
-        self.run_at_edit = QDateTimeEdit()
-        self.run_at_edit.setCalendarPopup(True)
-        self.run_at_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.run_at_edit.setTimeSpec(Qt.TimeSpec.LocalTime)
-        self.run_at_edit.setDateTime(_qdt_from_local(default_once_at()))
-        self.run_at_edit.dateTimeChanged.connect(lambda *_: self._refresh_hint())
+        # 仅一次：日期和时间分开，改时间时日期保持不动
+        once_row = QHBoxLayout()
+        once_row.setContentsMargins(0, 0, 0, 0)
+        self.run_date_edit = QDateEdit()
+        self.run_date_edit.setCalendarPopup(True)
+        self.run_date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.run_time_edit = QTimeEdit()
+        self.run_time_edit.setDisplayFormat("HH:mm:ss")
+        default_once = default_once_at()
+        _set_date_edit(self.run_date_edit, default_once)
+        _set_time_edit(self.run_time_edit, default_once)
+        self.run_date_edit.dateChanged.connect(lambda *_: self._refresh_hint())
+        self.run_time_edit.timeChanged.connect(lambda *_: self._refresh_hint())
+        once_row.addWidget(self.run_date_edit)
+        once_row.addWidget(self.run_time_edit)
+        once_row.addStretch(1)
+        self.run_at_wrap = QWidget()
+        self.run_at_wrap.setLayout(once_row)
 
         # 按间隔
         interval_row = QHBoxLayout()
@@ -200,8 +218,8 @@ class SchedulePage(QWidget):
 
         # 每天 / 工作日 / 每周 的时刻
         self.time_edit = QTimeEdit()
-        self.time_edit.setDisplayFormat("HH:mm")
-        self.time_edit.setTime(QTime(17, 30))
+        self.time_edit.setDisplayFormat("HH:mm:ss")
+        self.time_edit.setTime(QTime(18, 0, 0))
         self.time_edit.timeChanged.connect(self._on_freq_changed)
 
         self.weekday_combo = QComboBox()
@@ -235,7 +253,7 @@ class SchedulePage(QWidget):
 
         form.addRow("名称", self.name_edit)
         form.addRow("类型", self.mode_combo)
-        form.addRow("执行时间", self.run_at_edit)
+        form.addRow("执行时间", self.run_at_wrap)
         form.addRow("间隔", self.interval_wrap)
         form.addRow("时刻", self.time_edit)
         form.addRow("星期", self.weekday_combo)
@@ -281,15 +299,16 @@ class SchedulePage(QWidget):
                 "流程",
             ]
         )
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        configure_table(self.table)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setMouseTracking(True)
+        self.table.setWordWrap(False)
         self.table.setColumnHidden(0, True)
         self.table.itemSelectionChanged.connect(self._on_select)
         layout.addWidget(self.table, 1)
@@ -298,6 +317,10 @@ class SchedulePage(QWidget):
         self._on_mode_changed()
         self.refresh()
         self._refresh_hint()
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self.refresh()
 
     def _mode(self) -> str:
         return str(self.mode_combo.currentData() or "once")
@@ -317,8 +340,10 @@ class SchedulePage(QWidget):
         custom = mode == "cron"
         show_cron = mode != "once"
 
-        self._set_field_visible(self.run_at_edit, once)
-        self.run_at_edit.setEnabled(once)
+        self._set_field_visible(self.run_at_wrap, once)
+        self.run_at_wrap.setEnabled(once)
+        self.run_date_edit.setEnabled(once)
+        self.run_time_edit.setEnabled(once)
         self._set_field_visible(self.interval_wrap, interval)
         self.interval_wrap.setEnabled(interval)
         self._set_field_visible(self.time_edit, daily_like)
@@ -385,17 +410,17 @@ class SchedulePage(QWidget):
             elif freq == "daily":
                 self.mode_combo.setCurrentIndex(self.mode_combo.findData("daily"))
                 self.time_edit.setTime(
-                    QTime(int(params.get("hour") or 17), int(params.get("minute") or 30))
+                    QTime(int(params.get("hour") or 18), int(params.get("minute") or 0), 0)
                 )
             elif freq == "weekdays":
                 self.mode_combo.setCurrentIndex(self.mode_combo.findData("weekdays"))
                 self.time_edit.setTime(
-                    QTime(int(params.get("hour") or 17), int(params.get("minute") or 30))
+                    QTime(int(params.get("hour") or 18), int(params.get("minute") or 0), 0)
                 )
             elif freq == "weekly":
                 self.mode_combo.setCurrentIndex(self.mode_combo.findData("weekly"))
                 self.time_edit.setTime(
-                    QTime(int(params.get("hour") or 17), int(params.get("minute") or 30))
+                    QTime(int(params.get("hour") or 18), int(params.get("minute") or 0), 0)
                 )
                 didx = self.weekday_combo.findData(int(params.get("dow") or 1))
                 self.weekday_combo.setCurrentIndex(didx if didx >= 0 else 1)
@@ -432,9 +457,9 @@ class SchedulePage(QWidget):
 
     def _refresh_hint(self) -> None:
         if self._mode() == "once":
-            dt = _local_from_qdt(self.run_at_edit.dateTime())
+            dt = _local_from_date_time(self.run_date_edit, self.run_time_edit)
             self.time_hint.setText(
-                f"将在 {dt.strftime('%Y-%m-%d %H:%M')}（本地）执行一次，完成后自动停用。"
+                f"将在 {dt.strftime('%Y-%m-%d %H:%M:%S')}（本地）执行一次，完成后自动停用。"
             )
             return
         expr = self.cron_edit.text().strip()
@@ -462,10 +487,12 @@ class SchedulePage(QWidget):
         self._editing_id = None
         self.name_edit.clear()
         self.mode_combo.setCurrentIndex(self.mode_combo.findData("once"))
-        self.run_at_edit.setDateTime(_qdt_from_local(default_once_at()))
+        default_once = default_once_at()
+        _set_date_edit(self.run_date_edit, default_once)
+        _set_time_edit(self.run_time_edit, default_once)
         self.interval_spin.setValue(5)
         self.interval_unit.setCurrentIndex(self.interval_unit.findData("minute"))
-        self.time_edit.setTime(QTime(17, 30))
+        self.time_edit.setTime(QTime(18, 0, 0))
         self.weekday_combo.setCurrentIndex(self.weekday_combo.findData(1))
         self.cron_edit.setText(self.DEFAULT_CRON)
         self.path_edit.clear()
@@ -481,6 +508,8 @@ class SchedulePage(QWidget):
             return
         r = rows[0].row()
         sid = self.table.item(r, 0).text()
+        if sid == self._editing_id:
+            return
         self._editing_id = sid
         self.name_edit.setText(self.table.item(r, 1).text())
         mode = self.table.item(r, 2).data(Qt.ItemDataRole.UserRole) or "cron"
@@ -491,9 +520,12 @@ class SchedulePage(QWidget):
                 dt = datetime.fromisoformat(str(when))
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=_local_tz())
-                self.run_at_edit.setDateTime(_qdt_from_local(dt))
+                _set_date_edit(self.run_date_edit, dt)
+                _set_time_edit(self.run_time_edit, dt)
             except ValueError:
-                self.run_at_edit.setDateTime(_qdt_from_local(default_once_at()))
+                fallback = default_once_at()
+                _set_date_edit(self.run_date_edit, fallback)
+                _set_time_edit(self.run_time_edit, fallback)
             self._on_mode_changed()
         else:
             self._apply_cron_to_freq_ui(str(when) or self.DEFAULT_CRON)
@@ -526,7 +558,7 @@ class SchedulePage(QWidget):
             if row.run_at:
                 local = _local_from_db(row.run_at)
                 return (
-                    f"一次 · {local.strftime('%Y-%m-%d %H:%M')}",
+                    f"一次 · {local.strftime('%Y-%m-%d %H:%M:%S')}",
                     local.isoformat(),
                     "仅一次",
                 )
@@ -556,7 +588,7 @@ class SchedulePage(QWidget):
                 r.playbook_path,
             ]
             for c, v in enumerate(vals):
-                item = QTableWidgetItem(str(v))
+                item = table_item(v)
                 if c == 2:
                     item.setData(Qt.ItemDataRole.UserRole, mode)
                 if c == 3:
@@ -589,7 +621,7 @@ class SchedulePage(QWidget):
         save_mode = "once" if mode == "once" else "cron"
         if mode == "once":
             # 本地墙钟；入库由 SchedulerService 转为 UTC
-            run_at = _local_from_qdt(self.run_at_edit.dateTime())
+            run_at = _local_from_date_time(self.run_date_edit, self.run_time_edit)
         else:
             if mode != "cron":
                 self._apply_freq_to_cron()
@@ -619,7 +651,7 @@ class SchedulePage(QWidget):
             )
             self._editing_id = sid
             self.edit_hint.setText(f"当前：编辑 {sid[:8]}…")
-            QMessageBox.information(self, "成功", "调度已保存。")
+            show_status(self, "调度已保存。")
             self.refresh()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
@@ -627,11 +659,9 @@ class SchedulePage(QWidget):
     def _tick(self) -> None:
         fired = self.container.scheduler.tick_once()
         if fired:
-            QMessageBox.information(
-                self, "扫描完成", f"本次触发 {len(fired)} 个任务，可到「执行记录」查看。"
-            )
+            show_status(self, f"本次触发 {len(fired)} 个任务，可到「执行记录」查看。")
         else:
-            QMessageBox.information(self, "扫描完成", "本次没有到期任务。")
+            show_status(self, "本次没有到期任务。")
         self.refresh()
 
     def _toggle_enabled(self) -> None:
@@ -642,6 +672,7 @@ class SchedulePage(QWidget):
         sid = self.table.item(rows[0].row(), 0).text()
         enabled_now = self.table.item(rows[0].row(), 4).text() == "是"
         self.container.scheduler.set_enabled(sid, not enabled_now)
+        show_status(self, "调度已启用。" if not enabled_now else "调度已停用。")
         self.refresh()
 
     def _delete(self) -> None:
@@ -661,3 +692,4 @@ class SchedulePage(QWidget):
         self.container.scheduler.delete(sid)
         self._clear_form()
         self.refresh()
+        show_status(self, f"已删除调度「{name}」。")

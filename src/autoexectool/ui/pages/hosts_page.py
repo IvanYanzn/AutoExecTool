@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
@@ -10,13 +11,16 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from autoexectool.app.container import AppContainer
 from autoexectool.application.host_service import HostService
+from autoexectool.ui.notify import show_status
+from autoexectool.ui.widgets.table import configure_table, table_item
+
+_DEFAULT_PORTS = {"ssh": "22", "winrm": "5985", "local": ""}
 
 
 class HostsPage(QWidget):
@@ -57,20 +61,35 @@ class HostsPage(QWidget):
         self.address_edit = QLineEdit()
         self.protocol_combo = QComboBox()
         self.protocol_combo.addItems(["local", "ssh", "winrm"])
+        self.protocol_combo.currentTextChanged.connect(self._on_protocol_changed)
         self.os_combo = QComboBox()
         self.os_combo.addItems(["windows", "linux"])
         self.port_edit = QLineEdit()
         self.port_edit.setPlaceholderText("默认：ssh=22 / winrm=5985")
+        self.name_edit.returnPressed.connect(self._add_host)
+        self.address_edit.returnPressed.connect(self._add_host)
+        self.port_edit.returnPressed.connect(self._add_host)
         form.addRow("名称", self.name_edit)
         form.addRow("地址", self.address_edit)
         form.addRow("协议", self.protocol_combo)
         form.addRow("系统", self.os_combo)
         form.addRow("端口", self.port_edit)
+        self.host_edit_hint = QLabel(
+            "当前：新建主机。点表格中的主机可载入修改；按住 Ctrl 可多选后保存主机组。"
+        )
+        self.host_edit_hint.setObjectName("MutedLabel")
+        form.addRow("", self.host_edit_hint)
         layout.addLayout(form)
+        self._editing_host_id: str | None = None
+        self._editing_group_id: str | None = None
+        self._syncing_host_selection = False
 
         btn_row = QHBoxLayout()
         add_btn = QPushButton("保存主机")
+        add_btn.setObjectName("PrimaryButton")
         add_btn.clicked.connect(self._add_host)
+        new_btn = QPushButton("新建主机")
+        new_btn.clicked.connect(self._clear_host_form)
         refresh_btn = QPushButton("刷新")
         refresh_btn.clicked.connect(self.refresh)
         test_btn = QPushButton("测试选中连接")
@@ -78,6 +97,7 @@ class HostsPage(QWidget):
         del_btn = QPushButton("删除选中")
         del_btn.clicked.connect(self._delete_selected)
         btn_row.addWidget(add_btn)
+        btn_row.addWidget(new_btn)
         btn_row.addWidget(refresh_btn)
         btn_row.addWidget(test_btn)
         btn_row.addWidget(del_btn)
@@ -88,8 +108,10 @@ class HostsPage(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["ID", "名称", "协议", "地址", "端口", "系统"]
         )
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.table)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setColumnHidden(0, True)
+        self.table.itemSelectionChanged.connect(self._on_host_selection_changed)
         layout.addWidget(self.table, 1)
 
         cred_title = QLabel("凭证（加密存储）")
@@ -101,6 +123,9 @@ class HostsPage(QWidget):
         self.cred_pass = QLineEdit()
         self.cred_pass.setEchoMode(QLineEdit.EchoMode.Password)
         self.cred_pass.setPlaceholderText("修改时留空表示不改密码")
+        self.cred_name.returnPressed.connect(self._save_cred)
+        self.cred_user.returnPressed.connect(self._save_cred)
+        self.cred_pass.returnPressed.connect(self._save_cred)
         self.cred_edit_hint = QLabel("当前：新建凭证")
         self.cred_edit_hint.setObjectName("MutedLabel")
         cred_form.addRow("凭证名", self.cred_name)
@@ -192,8 +217,8 @@ class HostsPage(QWidget):
 
         self.cred_table = QTableWidget(0, 3)
         self.cred_table.setHorizontalHeaderLabels(["ID", "名称", "类型"])
-        self.cred_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.cred_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.cred_table)
+        self.cred_table.setColumnHidden(0, True)
         self.cred_table.itemSelectionChanged.connect(self._on_cred_selection_changed)
         self.cred_table.cellDoubleClicked.connect(lambda *_: self._load_selected_cred())
         layout.addWidget(self.cred_table, 1)
@@ -204,23 +229,37 @@ class HostsPage(QWidget):
         gform = QFormLayout()
         self.group_name = QLineEdit()
         self.group_name.setPlaceholderText("组名，如 web-prod")
+        self.group_name.returnPressed.connect(self._save_group)
+        self.group_edit_hint = QLabel("当前：新建主机组。点表格中的组可载入成员。")
+        self.group_edit_hint.setObjectName("MutedLabel")
         gform.addRow("组名", self.group_name)
+        gform.addRow("", self.group_edit_hint)
         layout.addLayout(gform)
         grow = QHBoxLayout()
         save_group = QPushButton("保存组（含当前选中主机）")
+        save_group.setObjectName("PrimaryButton")
         save_group.clicked.connect(self._save_group)
+        new_group = QPushButton("新建组")
+        new_group.clicked.connect(self._clear_group_form)
         del_group = QPushButton("删除选中组")
         del_group.clicked.connect(self._delete_group)
         grow.addWidget(save_group)
+        grow.addWidget(new_group)
         grow.addWidget(del_group)
         grow.addStretch(1)
         layout.addLayout(grow)
         self.group_table = QTableWidget(0, 3)
         self.group_table.setHorizontalHeaderLabels(["ID", "名称", "成员数"])
-        self.group_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.group_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.group_table)
+        self.group_table.setColumnHidden(0, True)
+        self.group_table.itemSelectionChanged.connect(self._on_group_selection_changed)
         layout.addWidget(self.group_table, 1)
 
+        self.refresh()
+        self._refresh_unlock_label()
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
         self.refresh()
         self._refresh_unlock_label()
 
@@ -240,35 +279,71 @@ class HostsPage(QWidget):
         self._refresh_unlock_label()
 
     def refresh(self) -> None:
-        hosts = self.svc.list_hosts()
-        self.table.setRowCount(0)
-        for h in hosts:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            values = [
-                h.id,
-                h.name,
-                h.protocol.value,
-                h.address,
-                str(h.port),
-                h.os_type.value,
-            ]
-            for col, val in enumerate(values):
-                self.table.setItem(row, col, QTableWidgetItem(val))
+        selected_hosts = self._selected_host_ids()
+        selected_cred = self._selected_cred_id()
+        selected_group = self._selected_group_id()
+        self._syncing_host_selection = True
+        try:
+            hosts = self.svc.list_hosts()
+            self.table.setRowCount(0)
+            for h in hosts:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                values = [
+                    h.id,
+                    h.name,
+                    h.protocol.value,
+                    h.address,
+                    str(h.port),
+                    h.os_type.value,
+                ]
+                for col, val in enumerate(values):
+                    self.table.setItem(row, col, table_item(val))
+            restore_hosts = selected_hosts or (
+                [self._editing_host_id] if self._editing_host_id else []
+            )
+            self._select_host_ids(restore_hosts)
 
-        self.cred_table.setRowCount(0)
-        for cid, name, auth_type in self.svc.list_credentials():
-            row = self.cred_table.rowCount()
-            self.cred_table.insertRow(row)
-            for col, val in enumerate([cid, name, auth_type]):
-                self.cred_table.setItem(row, col, QTableWidgetItem(val))
+            self.cred_table.setRowCount(0)
+            for cid, name, auth_type in self.svc.list_credentials():
+                row = self.cred_table.rowCount()
+                self.cred_table.insertRow(row)
+                for col, val in enumerate([cid, name, auth_type]):
+                    self.cred_table.setItem(row, col, table_item(val))
+            restore_cred = selected_cred or self._editing_cred_id
+            if restore_cred:
+                self._select_table_id(self.cred_table, restore_cred)
 
-        self.group_table.setRowCount(0)
-        for g in self.svc.list_host_groups():
-            row = self.group_table.rowCount()
-            self.group_table.insertRow(row)
-            for col, val in enumerate([g.id, g.name, str(len(g.host_ids))]):
-                self.group_table.setItem(row, col, QTableWidgetItem(val))
+            self.group_table.setRowCount(0)
+            for g in self.svc.list_host_groups():
+                row = self.group_table.rowCount()
+                self.group_table.insertRow(row)
+                for col, val in enumerate([g.id, g.name, str(len(g.host_ids))]):
+                    self.group_table.setItem(row, col, table_item(val))
+            restore_group = selected_group or self._editing_group_id
+            if restore_group:
+                self._select_table_id(self.group_table, restore_group)
+        finally:
+            self._syncing_host_selection = False
+
+    def _select_table_id(self, table: QTableWidget, item_id: str) -> None:
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item and item.text() == item_id:
+                table.selectRow(row)
+                return
+
+    def _select_host_ids(self, host_ids: list[str]) -> None:
+        wanted = {hid for hid in host_ids if hid}
+        self.table.clearSelection()
+        if not wanted:
+            return
+        selection = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item and item.text() in wanted:
+                selection.select(self.table.model().index(row, 0), flags)
 
     def _selected_host_id(self) -> str | None:
         rows = self.table.selectionModel().selectedRows()
@@ -277,18 +352,79 @@ class HostsPage(QWidget):
         item = self.table.item(rows[0].row(), 0)
         return item.text() if item else None
 
+    def _clear_host_form(self) -> None:
+        self._editing_host_id = None
+        self.name_edit.clear()
+        self.address_edit.clear()
+        self.protocol_combo.setCurrentIndex(0)
+        self.os_combo.setCurrentIndex(0)
+        self.port_edit.clear()
+        self.host_edit_hint.setText(
+            "当前：新建主机。点表格中的主机可载入修改；按住 Ctrl 可多选后保存主机组。"
+        )
+        self.table.clearSelection()
+        self.name_edit.setFocus()
+
+    def _on_protocol_changed(self, protocol: str) -> None:
+        current = self.port_edit.text().strip()
+        defaults = set(_DEFAULT_PORTS.values()) | {"0"}
+        if current and current not in defaults:
+            return
+        self.port_edit.setText(_DEFAULT_PORTS.get(protocol, ""))
+
+    def _on_host_selection_changed(self) -> None:
+        if self._syncing_host_selection:
+            return
+        ids = self._selected_host_ids()
+        if not ids:
+            return
+        if len(ids) > 1:
+            self.host_edit_hint.setText(
+                f"已选中 {len(ids)} 台主机。保存主机组时会使用这些成员。"
+            )
+            return
+        host_id = ids[0]
+        if host_id == self._editing_host_id:
+            return
+        host = next((h for h in self.svc.list_hosts() if h.id == host_id), None)
+        if host is None:
+            return
+        self._editing_host_id = host.id
+        self.name_edit.setText(host.name)
+        self.address_edit.setText(host.address)
+        pidx = self.protocol_combo.findText(host.protocol.value)
+        self.protocol_combo.blockSignals(True)
+        self.protocol_combo.setCurrentIndex(pidx if pidx >= 0 else 0)
+        self.protocol_combo.blockSignals(False)
+        oidx = self.os_combo.findText(host.os_type.value)
+        self.os_combo.setCurrentIndex(oidx if oidx >= 0 else 0)
+        self.port_edit.setText(str(host.port or ""))
+        self.host_edit_hint.setText(f"当前：编辑主机 {host.name}。改完后点「保存主机」。")
+
     def _add_host(self) -> None:
         try:
             port_text = self.port_edit.text().strip()
+            credential_id = None
+            if self._editing_host_id:
+                current = next(
+                    (h for h in self.svc.list_hosts() if h.id == self._editing_host_id),
+                    None,
+                )
+                if current is not None:
+                    credential_id = current.credential_id
             host = self.svc.upsert_host(
                 name=self.name_edit.text().strip(),
                 address=self.address_edit.text().strip(),
                 protocol=self.protocol_combo.currentText(),
                 os_type=self.os_combo.currentText(),
                 port=int(port_text) if port_text else None,
+                credential_id=credential_id,
+                host_id=self._editing_host_id,
             )
-            QMessageBox.information(self, "成功", f"已保存主机：{host.name}")
+            self._editing_host_id = host.id
+            show_status(self, f"已保存主机：{host.name}")
             self.refresh()
+            self._select_host_ids([host.id])
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
@@ -313,11 +449,15 @@ class HostsPage(QWidget):
     def _delete_selected(self) -> None:
         host_id = self._selected_host_id()
         if not host_id:
+            QMessageBox.warning(self, "提示", "请先选中一台主机。")
             return
         if QMessageBox.question(self, "确认", "确定删除该主机？") != QMessageBox.StandardButton.Yes:
             return
         self.svc.delete_host(host_id)
+        if self._editing_host_id == host_id:
+            self._clear_host_form()
         self.refresh()
+        show_status(self, "主机已删除。")
 
     def _ensure_vault(self) -> bool:
         from autoexectool.ui.dialogs.master_password import (
@@ -418,7 +558,7 @@ class HostsPage(QWidget):
             self.svc.delete_credential(cred_id)
             if self._editing_cred_id == cred_id:
                 self._clear_cred_form()
-            QMessageBox.information(self, "成功", "凭证已删除。")
+            show_status(self, "凭证已删除。")
             self.refresh()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
@@ -441,7 +581,7 @@ class HostsPage(QWidget):
                     credential_id=self._editing_cred_id,
                     keep_password_if_empty=True,
                 )
-                QMessageBox.information(self, "成功", f"已更新密钥凭证：{cred.name}")
+                show_status(self, f"已更新密钥凭证：{cred.name}")
                 self.refresh()
             except Exception as exc:  # noqa: BLE001
                 QMessageBox.critical(self, "失败", str(exc))
@@ -460,7 +600,7 @@ class HostsPage(QWidget):
                 keep_password_if_empty=True,
             )
             action = "已更新" if self._editing_cred_id else "已保存"
-            QMessageBox.information(self, "成功", f"{action}密码凭证：{cred.name}")
+            show_status(self, f"{action}密码凭证：{cred.name}")
             self.cred_pass.clear()
             self._editing_cred_id = cred.id
             self._editing_cred_auth = "password"
@@ -508,11 +648,7 @@ class HostsPage(QWidget):
         try:
             line, path = self.svc.get_credential_public_key(cred_id)
             QGuiApplication.clipboard().setText(line)
-            QMessageBox.information(
-                self,
-                "已复制",
-                f"公钥已复制到剪贴板。\n文件：{path or '（内存导出）'}",
-            )
+            show_status(self, f"公钥已复制到剪贴板。文件：{path or '（内存导出）'}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
@@ -564,9 +700,7 @@ class HostsPage(QWidget):
             return
         try:
             host = self.svc.bind_credential(host_id, cred_id)
-            QMessageBox.information(
-                self, "成功", f"已将凭证绑定到主机「{host.name}」。"
-            )
+            show_status(self, f"已将凭证绑定到主机「{host.name}」。")
             self.refresh()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
@@ -621,20 +755,68 @@ class HostsPage(QWidget):
             QMessageBox.warning(self, "提示", "请在主机表中选中至少一台成员主机。")
             return
         try:
-            g = self.svc.upsert_host_group(name=name, host_ids=host_ids)
-            QMessageBox.information(self, "成功", f"已保存主机组：{g.name}（{len(g.host_ids)} 台）")
+            g = self.svc.upsert_host_group(
+                name=name,
+                host_ids=host_ids,
+                group_id=self._editing_group_id,
+            )
+            self._editing_group_id = g.id
+            self.group_edit_hint.setText(f"当前：编辑主机组 {g.name}。改成员后再次保存即可。")
+            show_status(self, f"已保存主机组：{g.name}（{len(g.host_ids)} 台）")
             self.refresh()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
-    def _delete_group(self) -> None:
+    def _selected_group_id(self) -> str | None:
         rows = self.group_table.selectionModel().selectedRows()
         if not rows:
-            return
+            return None
         item = self.group_table.item(rows[0].row(), 0)
-        if not item:
+        return item.text() if item else None
+
+    def _clear_group_form(self) -> None:
+        self._editing_group_id = None
+        self.group_name.clear()
+        self.group_edit_hint.setText("当前：新建主机组。点表格中的组可载入成员。")
+        self.group_table.clearSelection()
+        self.group_name.setFocus()
+
+    def _on_group_selection_changed(self) -> None:
+        if self._syncing_host_selection:
             return
-        if QMessageBox.question(self, "确认", "确定删除该主机组？") != QMessageBox.StandardButton.Yes:
+        group_id = self._selected_group_id()
+        if not group_id or group_id == self._editing_group_id:
             return
-        self.svc.delete_host_group(item.text())
+        group = next((g for g in self.svc.list_host_groups() if g.id == group_id), None)
+        if group is None:
+            return
+        self._editing_group_id = group.id
+        self.group_name.setText(group.name)
+        self.group_edit_hint.setText(
+            f"当前：编辑主机组 {group.name}。可改成员后保存，或点「新建组」。"
+        )
+        self._syncing_host_selection = True
+        try:
+            self._select_host_ids(list(group.host_ids))
+        finally:
+            self._syncing_host_selection = False
+        if len(group.host_ids) > 1:
+            self.host_edit_hint.setText(
+                f"已选中 {len(group.host_ids)} 台主机。保存主机组时会使用这些成员。"
+            )
+
+    def _delete_group(self) -> None:
+        group_id = self._selected_group_id()
+        if not group_id:
+            QMessageBox.warning(self, "提示", "请先选中一个主机组。")
+            return
+        if (
+            QMessageBox.question(self, "确认", "确定删除该主机组？")
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.svc.delete_host_group(group_id)
+        if self._editing_group_id == group_id:
+            self._clear_group_form()
         self.refresh()
+        show_status(self, "主机组已删除。")

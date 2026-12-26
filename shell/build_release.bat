@@ -123,7 +123,8 @@ if not exist "release\AutoExecTool\AutoExecTool.exe" (
   goto :done
 )
 
-echo [AutoExecTool] Ensure release data skeleton (do not overwrite user files)...
+echo [AutoExecTool] Ensure release data skeleton...
+echo [AutoExecTool] Reset playbooks to README.txt only.
 call :ensure_data_skeleton "release\AutoExecTool\data"
 if errorlevel 1 (
   echo [AutoExecTool] ERROR: data skeleton failed
@@ -155,9 +156,25 @@ for %%D in (
   "%DS%\backups"
   "%DS%\tmp"
 ) do if not exist %%~D mkdir %%~D
-if not exist "%DS%\config\playbooks\README.txt" (
-  if exist "dist_build\dist\AutoExecTool\data\config\playbooks\README.txt" (
-    copy /Y "dist_build\dist\AutoExecTool\data\config\playbooks\README.txt" "%DS%\config\playbooks\README.txt" >nul
+call :reset_playbooks "%DS%\config\playbooks" "dist_build\dist\AutoExecTool\data\config\playbooks\README.txt"
+if errorlevel 1 exit /b 1
+exit /b 0
+
+:reset_playbooks
+set "PB=%~1"
+set "README_SRC=%~2"
+if "%PB%"=="" exit /b 1
+if not exist "%PB%" mkdir "%PB%"
+for /d %%D in ("%PB%\*") do rd /s /q "%%~D"
+for %%F in ("%PB%\*") do (
+  if /I not "%%~nxF"=="README.txt" del /f /q "%%~F"
+)
+if not exist "%PB%\README.txt" (
+  if exist "%README_SRC%" (
+    copy /Y "%README_SRC%" "%PB%\README.txt" >nul
+  ) else (
+    echo Put your business playbook YAML here ^(optional subfolders by environment^).>"%PB%\README.txt"
+    echo Release package ships README.txt only.>>"%PB%\README.txt"
   )
 )
 exit /b 0

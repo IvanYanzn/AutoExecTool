@@ -5,14 +5,13 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QHeaderView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMessageBox,
     QPushButton,
     QSplitter,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -20,7 +19,9 @@ from PySide6.QtWidgets import (
 from autoexectool.app.container import AppContainer
 from autoexectool.application.session_service import SessionService
 from autoexectool.orchestrator.timeline import TimelineReader
+from autoexectool.ui.notify import show_status
 from autoexectool.ui.widgets.log_console import LogConsole
+from autoexectool.ui.widgets.table import configure_table, table_item
 
 
 def _format_started_at(value: datetime | None) -> str:
@@ -76,17 +77,16 @@ class SessionsPage(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["执行时间", "流程", "状态", "触发", "失败步", "摘要", "ID"]
         )
+        configure_table(self.table)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         left_layout.addWidget(self.table, 2)
 
         self.steps = QTableWidget(0, 4)
         self.steps.setHorizontalHeaderLabels(["步骤", "动作", "状态", "消息"])
-        self.steps.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.steps)
         left_layout.addWidget(QLabel("步骤摘要"))
         left_layout.addWidget(self.steps, 1)
         splitter.addWidget(left)
@@ -110,10 +110,15 @@ class SessionsPage(QWidget):
         self.table.itemSelectionChanged.connect(self._on_select)
         self.refresh()
 
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self.refresh()
+
     def _timeline_file(self, session_id: str) -> Path:
         return self.container.paths.logs_exec / session_id / "timeline.jsonl"
 
     def refresh(self) -> None:
+        selected = self._selected_id()
         self.table.setRowCount(0)
         for s in self.svc.list_sessions():
             i = self.table.rowCount()
@@ -128,10 +133,22 @@ class SessionsPage(QWidget):
                 s.id,
             ]
             for c, v in enumerate(vals):
-                item = QTableWidgetItem(str(v))
+                item = table_item(v)
                 if c == 0:
                     item.setData(Qt.ItemDataRole.UserRole, s.id)
                 self.table.setItem(i, c, item)
+        restored = False
+        if selected:
+            for i in range(self.table.rowCount()):
+                item = self.table.item(i, 0)
+                if item and item.data(Qt.ItemDataRole.UserRole) == selected:
+                    self.table.selectRow(i)
+                    restored = True
+                    break
+        if selected and not restored:
+            self.steps.setRowCount(0)
+            self.timeline_view.clear_log()
+            self.timeline_path_label.setText("")
 
     def _selected_id(self) -> str | None:
         rows = self.table.selectionModel().selectedRows()
@@ -156,7 +173,7 @@ class SessionsPage(QWidget):
             i = self.steps.rowCount()
             self.steps.insertRow(i)
             for c, v in enumerate([st.step_key, st.action, st.status, st.message]):
-                self.steps.setItem(i, c, QTableWidgetItem(str(v)))
+                self.steps.setItem(i, c, table_item(v))
 
     def _load_timeline(self) -> None:
         sid = self._selected_id()
@@ -197,10 +214,9 @@ class SessionsPage(QWidget):
         try:
             new_id = self.svc.rerun(sid, from_failed_step=from_failed)
             runtime = self.container.orchestrator.get_status(new_id)
-            QMessageBox.information(
+            show_status(
                 self,
-                "重跑完成",
-                f"新会话：{new_id}\n状态：{runtime.status}\n摘要：{runtime.summary}",
+                f"重跑完成：{runtime.status}。新会话 {new_id[:8]}… {runtime.summary or ''}".strip(),
             )
             self.refresh()
         except Exception as exc:  # noqa: BLE001

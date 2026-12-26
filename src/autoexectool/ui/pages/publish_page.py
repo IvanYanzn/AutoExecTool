@@ -7,13 +7,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from autoexectool.app.container import AppContainer
 from autoexectool.publish.service import PublishService
+from autoexectool.ui.notify import show_status
+from autoexectool.ui.widgets.table import configure_table, table_item
 
 
 class PublishPage(QWidget):
@@ -64,7 +65,7 @@ class PublishPage(QWidget):
         self.records.setHorizontalHeaderLabels(
             ["时间", "版本", "状态", "备份路径", "摘要"]
         )
-        self.records.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.records)
         layout.addWidget(self.records, 1)
 
         self.output = QPlainTextEdit()
@@ -72,6 +73,10 @@ class PublishPage(QWidget):
         self.output.setPlaceholderText("发布/回滚输出…")
         layout.addWidget(self.output, 1)
 
+        self.refresh()
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
         self.refresh()
 
     def refresh(self) -> None:
@@ -104,14 +109,14 @@ class PublishPage(QWidget):
                 rec.summary,
             ]
             for col, val in enumerate(values):
-                self.records.setItem(row, col, QTableWidgetItem(val))
+                self.records.setItem(row, col, table_item(val))
 
     def _prepare_demo(self) -> None:
         try:
             app_id, env_id, package_id = self.svc.ensure_demo_app()
             self._app_id, self._env_id, self._package_id = app_id, env_id, package_id
             self.refresh()
-            QMessageBox.information(self, "成功", "演示应用 demo-api / local / 1.0.0 已就绪。")
+            show_status(self, "演示应用 demo-api / local / 1.0.0 已就绪。")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
@@ -136,6 +141,7 @@ class PublishPage(QWidget):
                 self.output.appendPlainText("\n".join(result.get("plan") or []))
             else:
                 self.output.appendPlainText(str(result))
+                show_status(self, "发布已完成，可在下方记录中查看结果。")
             self.refresh()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "发布失败", str(exc))
@@ -155,7 +161,7 @@ class PublishPage(QWidget):
             self.output.appendPlainText(str(result))
             self.refresh()
             if result.get("status") == "Succeeded":
-                QMessageBox.information(self, "回滚成功", result.get("summary") or "完成")
+                show_status(self, result.get("summary") or "回滚完成。")
             else:
                 QMessageBox.warning(self, "回滚结束", result.get("summary") or str(result))
         except Exception as exc:  # noqa: BLE001

@@ -3,7 +3,19 @@ from __future__ import annotations
 from importlib.resources import files
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QTabBar
+
+
+class _HandCursorFilter(QObject):
+    """可点控件悬停时换成手型指针，让可点区域一眼能看出来。"""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Enter and isinstance(
+            watched, (QPushButton, QCheckBox, QTabBar)
+        ):
+            watched.setCursor(Qt.CursorShape.PointingHandCursor)
+        return False
 
 
 def _load_qss() -> str:
@@ -33,3 +45,6 @@ def apply_theme(app: QApplication) -> None:
     qss = _load_qss()
     if qss:
         app.setStyleSheet(qss)
+    cursor_filter = _HandCursorFilter(app)
+    app.installEventFilter(cursor_filter)
+    app._hand_cursor_filter = cursor_filter  # type: ignore[attr-defined]

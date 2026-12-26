@@ -17,6 +17,7 @@ from autoexectool import APP_NAME_EN, APP_NAME_ZH, __version__
 from autoexectool.app.container import AppContainer
 from autoexectool.application.backup_service import BackupService
 from autoexectool.application.log_cleanup import LogCleanupService
+from autoexectool.ui.notify import show_status
 
 
 class SettingsPage(QWidget):
@@ -147,12 +148,12 @@ class SettingsPage(QWidget):
     def _lock_master(self) -> None:
         self.container.master_keys.lock()
         self._refresh_vault_label()
-        QMessageBox.information(self, "已锁定", "保险库已锁定。再次使用远程凭证前请解锁。")
+        show_status(self, "保险库已锁定。再次使用远程凭证前请解锁。")
 
     def _backup(self) -> None:
         try:
             path = self.backup.create_backup()
-            QMessageBox.information(self, "备份成功", str(path))
+            show_status(self, f"备份成功：{path}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "备份失败", str(exc))
 
@@ -179,9 +180,8 @@ class SettingsPage(QWidget):
     def _cleanup_logs(self) -> None:
         try:
             result = self.cleanup.cleanup(self.retain_days.value())
-            QMessageBox.information(
+            show_status(
                 self,
-                "完成",
                 f"已清理目录 {result['dirs']} 个，文件 {result['files']} 个。",
             )
         except Exception as exc:  # noqa: BLE001

@@ -11,6 +11,16 @@ from PySide6.QtWidgets import QMessageBox, QWidget
 _open_boxes: WeakKeyDictionary[QWidget, list[QMessageBox]] = WeakKeyDictionary()
 
 
+def show_status(widget: QWidget, text: str, *, timeout_ms: int = 5000) -> None:
+    """把日常成功结果写到底部状态栏，避免每次都弹出要确认的对话框。"""
+    win = widget.window()
+    status_bar = getattr(win, "statusBar", None)
+    if callable(status_bar):
+        win.statusBar().showMessage(text, timeout_ms)
+        return
+    popup(widget, "提示", text)
+
+
 def popup(
     parent: QWidget | None,
     title: str,

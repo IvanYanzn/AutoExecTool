@@ -12,35 +12,167 @@ from autoexectool.connectors.base import ExecResult, RemoteSession
 from autoexectool.domain.errors import AppError, ErrorCode
 from autoexectool.domain.models import Credential, Host
 
-_hidden_console_ready = False
-
-
-def ensure_hidden_console() -> None:
-    """窗口程序下准备一个隐藏控制台，让 scp/ssh 子进程继承它，避免反复弹出黑窗口。"""
-    global _hidden_console_ready
-    if os.name != "nt" or _hidden_console_ready:
-        return
-    import ctypes
-
-    kernel = ctypes.windll.kernel32
-    user = ctypes.windll.user32
-    if kernel.GetConsoleWindow():
-        # 从已有命令行启动时沿用该控制台，不隐藏开发者窗口
-        _hidden_console_ready = True
-        return
-    if kernel.AllocConsole():
-        hwnd = kernel.GetConsoleWindow()
-        if hwnd:
-            user.ShowWindow(hwnd, 0)  # SW_HIDE
-    _hidden_console_ready = True
+# 本机 ssh/scp 不分配终端，并在空闲连接上保活。多标签同时发布时，
+# 远端命令已经结束的会话也能自己退出，不必再共用一个隐藏控制台。
+_SSH_HARDEN_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("RequestTTY", "no"),
+    ("ServerAliveInterval", "15"),
+    ("ServerAliveCountMax", "4"),
+)
+_SSH_EXE_NAMES = {"ssh", "scp", "ssh.exe", "scp.exe"}
+_CMD_STARTERS_AFTER = {"/c", "/k"}
 
 
 def no_window_kwargs() -> dict:
     """直接启动的短进程（探测用 ssh、taskkill）不分配可见窗口。"""
-    ensure_hidden_console()
     if os.name != "nt":
         return {}
     return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
+def _ssh_exe_name(token: str) -> str:
+    text = (token or "").strip().strip("\"'")
+    if not text:
+        return ""
+    return Path(text.replace("\\", "/")).name.lower()
+
+
+def _is_ssh_exe_token(token: str) -> bool:
+    return _ssh_exe_name(token) in _SSH_EXE_NAMES
+
+
+def missing_ssh_harden_flags(span: str) -> list[str]:
+    """返回这段 ssh/scp 调用里还没有的加固选项。"""
+    lower = (span or "").lower()
+    flags: list[str] = []
+    for key, value in _SSH_HARDEN_OPTIONS:
+        if key.lower() not in lower:
+            flags.append(f"-o {key}={value}")
+    return flags
+
+
+def harden_ssh_argv(args: list[str]) -> list[str]:
+    """给已拆好的 ssh/scp 参数补上无终端和保活选项。"""
+    if not args or not _is_ssh_exe_token(args[0]):
+        return list(args)
+    flags = missing_ssh_harden_flags(" ".join(args))
+    if not flags:
+        return list(args)
+    extra: list[str] = []
+    for flag in flags:
+        extra.extend(["-o", flag.split(" ", 1)[1]])
+    return [args[0], *extra, *args[1:]]
+
+
+def _read_cmd_token(text: str, start: int) -> tuple[str, int]:
+    n = len(text)
+    if start >= n:
+        return "", start
+    if text[start] in "\"'":
+        quote = text[start]
+        end = start + 1
+        while end < n and text[end] != quote:
+            end += 1
+        if end < n:
+            end += 1
+        return text[start:end], end
+    end = start
+    while end < n and text[end] not in " \t\r\n&|()":
+        end += 1
+    return text[start:end], end
+
+
+def _invocation_span_end(text: str, start: int) -> int:
+    """从 ssh/scp 参数起点扫到下一条未加引号的命令分隔符。"""
+    i = start
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch in "&|\n;":
+            return i
+        i += 1
+    return n
+
+
+def harden_local_ssh_command(command: str) -> str:
+    """给本机命令中的 ssh/scp 补上 RequestTTY 和保活，已有的选项不重复添加。"""
+    text = command or ""
+    lowered = text.lower()
+    if "ssh" not in lowered and "scp" not in lowered:
+        return command
+
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    at_command = True
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single or in_double:
+            out.append(ch)
+            if in_single and ch == "'":
+                in_single = False
+            elif in_double and ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch in " \t\r":
+            out.append(ch)
+            i += 1
+            continue
+        if ch in "&|\n;(":
+            out.append(ch)
+            at_command = True
+            i += 1
+            continue
+        if ch == ")":
+            out.append(ch)
+            at_command = False
+            i += 1
+            continue
+
+        token, end = _read_cmd_token(text, i)
+        if not token:
+            out.append(ch)
+            i += 1
+            continue
+        if token[0] == "'":
+            in_single = False
+        elif token[0] == '"':
+            in_double = False
+
+        if at_command and _is_ssh_exe_token(token):
+            span_end = _invocation_span_end(text, end)
+            flags = missing_ssh_harden_flags(text[i:span_end])
+            out.append(token)
+            if flags:
+                out.append(" ")
+                out.append(" ".join(flags))
+            i = end
+            at_command = False
+            continue
+
+        out.append(token)
+        at_command = token.lower() in _CMD_STARTERS_AFTER
+        i = end
+    return "".join(out)
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -195,17 +327,19 @@ class LocalConnector:
         cancel: threading.Event | None = None,
         on_output: Callable[[str, str], None] | None = None,
     ) -> ExecResult:
-        ensure_hidden_console()
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        command = harden_local_ssh_command(command)
+        popen_kwargs: dict = {
+            "shell": True,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        popen_kwargs.update(no_window_kwargs())
+        proc = subprocess.Popen(command, **popen_kwargs)
         _track_proc(session, proc)
 
         out_parts: list[str] = []

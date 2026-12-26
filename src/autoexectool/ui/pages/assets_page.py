@@ -8,15 +8,16 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QTabWidget,
     QTableWidget,
-    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from autoexectool.app.container import AppContainer
 from autoexectool.storage.repositories import CommandGroupRepository, VariableSetRepository
+from autoexectool.ui.notify import show_status
+from autoexectool.ui.widgets.table import configure_table, table_item
 
 
 class AssetsPage(QWidget):
@@ -46,13 +47,17 @@ class AssetsPage(QWidget):
         row = QHBoxLayout()
         self.vs_name = QLineEdit()
         self.vs_name.setPlaceholderText("变量集名称，如 env-dev")
+        self.vs_name.returnPressed.connect(self._save_varset)
         row.addWidget(self.vs_name, 1)
         btn_save = QPushButton("保存变量集")
         btn_save.setObjectName("PrimaryButton")
         btn_save.clicked.connect(self._save_varset)
+        btn_new = QPushButton("新建")
+        btn_new.clicked.connect(self._clear_varset)
         btn_refresh = QPushButton("刷新")
         btn_refresh.clicked.connect(self._refresh_varsets)
         row.addWidget(btn_save)
+        row.addWidget(btn_new)
         row.addWidget(btn_refresh)
         layout.addLayout(row)
         self.vs_editor = QPlainTextEdit()
@@ -60,7 +65,7 @@ class AssetsPage(QWidget):
         layout.addWidget(self.vs_editor, 1)
         self.vs_table = QTableWidget(0, 2)
         self.vs_table.setHorizontalHeaderLabels(["名称", "说明"])
-        self.vs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.vs_table)
         self.vs_table.cellClicked.connect(self._load_varset_row)
         layout.addWidget(self.vs_table, 1)
         self._refresh_varsets()
@@ -72,13 +77,17 @@ class AssetsPage(QWidget):
         row = QHBoxLayout()
         self.cg_name = QLineEdit()
         self.cg_name.setPlaceholderText("指令组名称，如 greet")
+        self.cg_name.returnPressed.connect(self._save_group)
         row.addWidget(self.cg_name, 1)
         btn_save = QPushButton("保存指令组")
         btn_save.setObjectName("PrimaryButton")
         btn_save.clicked.connect(self._save_group)
+        btn_new = QPushButton("新建")
+        btn_new.clicked.connect(self._clear_group)
         btn_refresh = QPushButton("刷新")
         btn_refresh.clicked.connect(self._refresh_groups)
         row.addWidget(btn_save)
+        row.addWidget(btn_new)
         row.addWidget(btn_refresh)
         layout.addLayout(row)
         self.cg_editor = QPlainTextEdit()
@@ -88,11 +97,28 @@ class AssetsPage(QWidget):
         layout.addWidget(self.cg_editor, 1)
         self.cg_table = QTableWidget(0, 2)
         self.cg_table.setHorizontalHeaderLabels(["名称", "说明"])
-        self.cg_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        configure_table(self.cg_table)
         self.cg_table.cellClicked.connect(self._load_group_row)
         layout.addWidget(self.cg_table, 1)
         self._refresh_groups()
         return w
+
+    def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().showEvent(event)
+        self._refresh_varsets()
+        self._refresh_groups()
+
+    def _clear_varset(self) -> None:
+        self.vs_name.clear()
+        self.vs_editor.clear()
+        self.vs_table.clearSelection()
+        self.vs_name.setFocus()
+
+    def _clear_group(self) -> None:
+        self.cg_name.clear()
+        self.cg_editor.clear()
+        self.cg_table.clearSelection()
+        self.cg_name.setFocus()
 
     def _refresh_varsets(self) -> None:
         self.vs_table.setRowCount(0)
@@ -100,8 +126,8 @@ class AssetsPage(QWidget):
             for row in VariableSetRepository(session).list():
                 r = self.vs_table.rowCount()
                 self.vs_table.insertRow(r)
-                self.vs_table.setItem(r, 0, QTableWidgetItem(row.name))
-                self.vs_table.setItem(r, 1, QTableWidgetItem(row.description or ""))
+                self.vs_table.setItem(r, 0, table_item(row.name))
+                self.vs_table.setItem(r, 1, table_item(row.description or ""))
 
     def _refresh_groups(self) -> None:
         self.cg_table.setRowCount(0)
@@ -109,8 +135,8 @@ class AssetsPage(QWidget):
             for row in CommandGroupRepository(session).list():
                 r = self.cg_table.rowCount()
                 self.cg_table.insertRow(r)
-                self.cg_table.setItem(r, 0, QTableWidgetItem(row.name))
-                self.cg_table.setItem(r, 1, QTableWidgetItem(row.description or ""))
+                self.cg_table.setItem(r, 0, table_item(row.name))
+                self.cg_table.setItem(r, 1, table_item(row.description or ""))
 
     def _load_varset_row(self, row: int, _col: int) -> None:
         item = self.vs_table.item(row, 0)
@@ -144,7 +170,7 @@ class AssetsPage(QWidget):
             with self.container.session_factory() as session:
                 VariableSetRepository(session).save(name, data)
             self._refresh_varsets()
-            QMessageBox.information(self, "成功", f"已保存变量集：{name}")
+            show_status(self, f"已保存变量集：{name}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
@@ -160,6 +186,6 @@ class AssetsPage(QWidget):
             with self.container.session_factory() as session:
                 CommandGroupRepository(session).save(name, data)
             self._refresh_groups()
-            QMessageBox.information(self, "成功", f"已保存指令组：{name}")
+            show_status(self, f"已保存指令组：{name}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
