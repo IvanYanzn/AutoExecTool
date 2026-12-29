@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import traceback
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -15,6 +17,10 @@ from autoexectool.security.crypto import CredentialVault, MasterKeyManager
 from autoexectool.storage.db import create_engine_for_paths, init_db, make_session_factory
 from autoexectool.storage.paths import DataPaths, resolve_data_paths
 from autoexectool.logging.setup import get_logger
+from autoexectool.events import EventBus, NullEventBus
+
+if TYPE_CHECKING:
+    from autoexectool.notification.service import NotificationService
 
 
 @dataclass
@@ -29,6 +35,9 @@ class AppContainer:
     orchestrator: Orchestrator
     scheduler: SchedulerService | None
     loaded_plugins: list[str] = field(default_factory=list)
+    event_bus: EventBus = field(default_factory=NullEventBus)
+    notification: NotificationService | None = None
+    notification_error: str = ""
 
 
 def build_container(data_root=None) -> AppContainer:
@@ -86,5 +95,20 @@ def build_container(data_root=None) -> AppContainer:
     orchestrator.resolve_host = host_svc.resolve_by_ref
 
     container.scheduler = SchedulerService(container)
+
+    try:
+        from autoexectool.notification.bootstrap import build_notification
+
+        bus, service = build_notification(
+            session_factory,
+            keys_dir=paths.keys,
+            logs_dir=paths.logs_exec,
+            verify=master.verify,
+            password_set=lambda: master.is_initialized,
+        )
+        container.event_bus = orchestrator.event_bus = bus
+        container.notification = service
+    except Exception:  # noqa: BLE001  推送模块不可用不影响主程序
+        container.notification_error = traceback.format_exc()
     return container
 

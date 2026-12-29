@@ -43,16 +43,16 @@ class HomePage(QWidget):
         layout.addWidget(guide)
 
         btn_row = QHBoxLayout()
-        for text, idx in (
-            ("去执行流程", 1),
-            ("去流程编排", 2),
-            ("去主机与凭证", 4),
-            ("去系统设置", 8),
+        for text, key in (
+            ("去执行流程", "run"),
+            ("去流程编排", "playbook"),
+            ("去主机与凭证", "hosts"),
+            ("去系统设置", "settings"),
         ):
             b = QPushButton(text)
             if text == "去执行流程":
                 b.setObjectName("PrimaryButton")
-            b.clicked.connect(lambda _=False, i=idx: self._goto(i))
+            b.clicked.connect(lambda _=False, k=key: self._goto(k))
             btn_row.addWidget(b)
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
@@ -79,10 +79,10 @@ class HomePage(QWidget):
 
         self._fill_tables()
 
-    def _goto(self, index: int) -> None:
+    def _goto(self, key: str) -> None:
         win = self.window()
-        if hasattr(win, "_goto"):
-            win._goto(index)  # type: ignore[attr-defined]
+        if hasattr(win, "goto_page"):
+            win.goto_page(key)  # type: ignore[attr-defined]
 
     def _fill_tables(self) -> None:
         os_map = {"any": "通用", "windows": "Windows", "linux": "Linux"}

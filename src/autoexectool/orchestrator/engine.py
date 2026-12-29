@@ -28,6 +28,8 @@ from autoexectool.orchestrator.host_lock import GLOBAL_HOST_LOCKS
 from autoexectool.orchestrator.includes import expand_playbook_includes
 from autoexectool.orchestrator.live_log import LiveStepLog
 from autoexectool.orchestrator.masking import mask_secrets
+from autoexectool.events import EventBus, NullEventBus
+from autoexectool.events.builtin import build_execution_finished, build_execution_started
 from autoexectool.orchestrator.schedule import compute_wait_seconds
 from autoexectool.orchestrator.session_store import SessionStore
 from autoexectool.orchestrator.success import evaluate_success
@@ -108,7 +110,9 @@ class Orchestrator:
         resolve_host: ResolveHostFn | None = None,
         lock_hosts: bool = True,
         session_store: SessionStore | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
+        self.event_bus = event_bus or NullEventBus()
         self.actions = actions
         self.connectors = connectors
         self.data_paths = data_paths
@@ -382,6 +386,12 @@ class Orchestrator:
                 on_session(session_id)
             except Exception:  # noqa: BLE001
                 logger.exception("on_session callback failed")
+        if not dry_run:
+            self.event_bus.emit_lazy(
+                lambda: build_execution_started(
+                    runtime, playbook, host, playbook_path, trigger, self.data_paths.playbooks
+                )
+            )
 
         skipping = bool(start_from_step)
         try:
@@ -514,6 +524,13 @@ class Orchestrator:
                 encoding="utf-8",
             )
             self._persist_runtime(runtime, dry_run=dry_run)
+            if not dry_run:
+                self.event_bus.emit_lazy(
+                    lambda: build_execution_finished(
+                        runtime, playbook, host, playbook_path, trigger, cancel.is_set(),
+                        self.data_paths.playbooks,
+                    )
+                )
         return session_id
 
     def _render_step_params(

@@ -14,6 +14,7 @@ from autoexectool.domain.errors import AppError, ErrorCode
 _KDF_ITERATIONS = 200_000
 _SALT_LEN = 16
 _NONCE_LEN = 12
+MIN_MASTER_PASSWORD_LEN = 8
 
 
 class MasterKeyManager:
@@ -63,6 +64,19 @@ class MasterKeyManager:
         except Exception as exc:  # noqa: BLE001
             raise AppError(ErrorCode.CRYPTO_ERROR, "主密码不正确。") from exc
         self._key = key
+
+    def verify(self, master_password: str) -> bool:
+        """只校验主密码，不改变保险库的解锁状态。"""
+        if not self.is_initialized or not master_password:
+            return False
+        try:
+            meta = json.loads(self._meta_path.read_text(encoding="utf-8"))
+            key = self._derive(master_password, base64.b64decode(meta["salt"]))
+            raw = base64.b64decode(meta["verifier"])
+            AESGCM(key).decrypt(raw[:_NONCE_LEN], raw[_NONCE_LEN:], None)
+        except Exception:  # noqa: BLE001
+            return False
+        return True
 
     def lock(self) -> None:
         self._key = None

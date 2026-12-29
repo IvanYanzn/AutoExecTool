@@ -84,8 +84,11 @@ class MainWindow(QMainWindow):
             "变量与指令组",
             "发布中心",
             "任务调度",
+            "消息推送",
             "系统设置",
         ]
+        self.page_keys = ["home", "run", "playbook", "sessions", "hosts", "assets",
+                          "publish", "schedule", "notification", "settings"]
         for text in labels:
             btn = QPushButton(text)
             btn.setObjectName("NavButton")
@@ -99,6 +102,20 @@ class MainWindow(QMainWindow):
         right = QVBoxLayout()
         self.stack = QStackedWidget()
         # 各页包进可滚动区域：内容再宽也能缩小窗口（出现滚动条）
+        notify_btn = self.nav_buttons[self.page_keys.index("notification")]
+        try:
+            from autoexectool.ui.pages.notification import NotificationPage, badge
+
+            notify_page = NotificationPage(container)
+            notify_page.failures_changed.connect(
+                lambda n: notify_btn.setText(badge("消息推送", n))
+            )
+        except Exception:  # noqa: BLE001  推送页面出错不影响主窗口
+            from autoexectool.logging.setup import get_logger
+
+            get_logger("ui").exception("notification page init failed")
+            notify_page = QLabel("消息推送模块不可用，请查看应用日志")
+            notify_page.setMargin(24)
         pages = [
             HomePage(container),
             RunPage(container),
@@ -108,6 +125,7 @@ class MainWindow(QMainWindow):
             AssetsPage(container),
             PublishPage(container),
             SchedulePage(container),
+            notify_page,
             SettingsPage(container),
         ]
         for p in pages:
@@ -125,6 +143,10 @@ class MainWindow(QMainWindow):
         )
 
         # 主密码仅在保存/使用远程加密凭证时需要，启动时不打断用户
+
+    def goto_page(self, key: str) -> None:
+        if key in self.page_keys:
+            self._goto(self.page_keys.index(key))
 
     def _goto(self, index: int) -> None:
         self.stack.setCurrentIndex(index)

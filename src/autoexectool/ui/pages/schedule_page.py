@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime, timezone
+from functools import cmp_to_key
 from pathlib import Path
 
 from croniter import croniter
-from PySide6.QtCore import QDate, Qt, QTime
+from PySide6.QtCore import QCollator, QDate, QLocale, Qt, QTime, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +31,14 @@ from PySide6.QtWidgets import (
 from autoexectool.app.container import AppContainer
 from autoexectool.application.host_service import HostService
 from autoexectool.runtime_paths import playbooks_dir, templates_dir
+from autoexectool.scheduler.overview import (
+    PENDING,
+    RUNNING,
+    STATE_ORDER,
+    ScheduleView,
+    build_overview,
+    format_seconds,
+)
 from autoexectool.ui.notify import show_status
 from autoexectool.ui.widgets.table import configure_table, table_item
 
@@ -133,10 +144,86 @@ def detect_freq_from_cron(expr: str) -> tuple[str, dict]:
     return "cron", {"cron": expr}
 
 
+_COLUMNS = [
+    ("id", "ID"),
+    ("name", "名称"),
+    ("mode", "类型"),
+    ("plan", "计划"),
+    ("enabled", "启用"),
+    ("state", "运行状态"),
+    ("next", "下次执行"),
+    ("last", "上次运行"),
+    ("result", "执行结果"),
+    ("duration", "耗时"),
+    ("summary", "执行结果摘要"),
+    ("session", "会话"),
+    ("host", "默认主机"),
+    ("path", "流程"),
+]
+COL = {key: i for i, (key, _) in enumerate(_COLUMNS)}
+
+_HEADER_TIPS = {
+    "state": "待执行：尚未执行过；执行中：正在运行；已执行：最近一次已结束",
+    "next": "已停用或已执行完的一次性任务没有下次执行时间",
+    "last": "最近一次执行结束的时间",
+    "duration": "最近一次执行的耗时；执行中显示已运行时长",
+    "session": "对应「执行记录」中的会话 ID 前 8 位",
+}
+
+_COLORS = {
+    RUNNING: "#0B6E99",
+    PENDING: "#B54708",
+    "Succeeded": "#067647",
+    "Failed": "#B42318",
+    "TriggerFailed": "#B42318",
+    "Cancelled": "#B54708",
+    "Interrupted": "#B54708",
+}
+_RESULT_ORDER = ["Failed", "TriggerFailed", "Interrupted", "Cancelled", "RolledBack", "Succeeded"]
+_MAX_WIDTH = {"name": 220, "plan": 220, "summary": 320, "host": 160, "path": 260}
+
+
+def _plan_key(view: ScheduleView) -> tuple:
+    """一次性任务按时间排在前面，周期任务按频率和时刻排列。"""
+    row = view.row
+    if (row.mode or "cron").lower() == "once":
+        return (0, _local_from_db(row.run_at).timestamp() if row.run_at else 0.0, "")
+    freq, p = detect_freq_from_cron(row.cron or "")
+    if freq == "interval":
+        return (1, float(p["every"] * (60 if p["unit"] == "hour" else 1)), "")
+    minute = float(p.get("hour", 0) * 60 + p.get("minute", 0))
+    if freq == "daily":
+        return (2, minute, "")
+    if freq == "weekdays":
+        return (3, minute, "")
+    if freq == "weekly":
+        return (4, ((p["dow"] - 1) % 7) * 1440 + minute, "")
+    return (5, 0.0, row.cron or "")
+
+
+def sort_views(views: list[ScheduleView], key, descending: bool = False) -> list[ScheduleView]:
+    """按 key 排序；空值无论升降序都排在最后。"""
+    collator = QCollator(QLocale(QLocale.Language.Chinese, QLocale.Country.China))
+    collator.setNumericMode(True)
+    collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+
+    def compare(a, b) -> int:
+        if isinstance(a, str):
+            return collator.compare(a, b)
+        return (a > b) - (a < b)
+
+    keyed = [(key(v), v) for v in views]
+    present = [(k, v) for k, v in keyed if k not in (None, "")]
+    missing = [v for k, v in keyed if k in (None, "")]
+    present.sort(key=cmp_to_key(lambda x, y: compare(x[0], y[0])), reverse=descending)
+    return [v for _, v in present] + missing
+
+
 class SchedulePage(QWidget):
     """流程级调度：仅一次 / 间隔 / 频率预设 / 自定义 Cron。"""
 
     DEFAULT_CRON = "0 18 * * *"
+    _tick_done = Signal(object)
 
     def __init__(self, container: AppContainer) -> None:
         super().__init__()
@@ -278,6 +365,8 @@ class SchedulePage(QWidget):
         tick_btn = QPushButton("立即扫描一次")
         tick_btn.setToolTip("立即检查是否有到期任务并触发（不等后台轮询）")
         tick_btn.clicked.connect(self._tick)
+        self.tick_btn = tick_btn
+        self._tick_done.connect(self._on_tick_done, Qt.ConnectionType.QueuedConnection)
         del_btn = QPushButton("删除选中")
         del_btn.clicked.connect(self._delete)
         for b in (save_btn, new_btn, refresh_btn, toggle_btn, tick_btn, del_btn):
@@ -285,33 +374,36 @@ class SchedulePage(QWidget):
         row.addStretch(1)
         layout.addLayout(row)
 
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(
-            [
-                "ID",
-                "名称",
-                "类型",
-                "计划",
-                "启用",
-                "默认主机",
-                "上次运行",
-                "上次状态",
-                "流程",
-            ]
-        )
+        self._views: list[ScheduleView] = []
+        self._by_id: dict[str, ScheduleView] = {}
+        self._hosts: dict[str, str] = {}
+        self._sort_col = "name"
+        self._sort_desc = False
+
+        self.table = QTableWidget(0, len(_COLUMNS))
+        self.table.setHorizontalHeaderLabels([label for _, label in _COLUMNS])
+        for key, text in _HEADER_TIPS.items():
+            self.table.horizontalHeaderItem(COL[key]).setToolTip(f"{text}\n点击表头排序")
+        for key, i in COL.items():
+            if key not in _HEADER_TIPS:
+                self.table.horizontalHeaderItem(i).setToolTip("点击表头排序")
         configure_table(self.table)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionsClickable(True)
+        self._mark_sort_header()
+        header.sectionClicked.connect(self._on_header_clicked)
         self.table.setMouseTracking(True)
         self.table.setWordWrap(False)
         self.table.setColumnHidden(0, True)
         self.table.itemSelectionChanged.connect(self._on_select)
         layout.addWidget(self.table, 1)
+
+        # 页面可见时自动更新运行状态
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(3000)
+        self._auto_timer.timeout.connect(self._auto_refresh)
 
         self._reload_hosts()
         self._on_mode_changed()
@@ -321,6 +413,11 @@ class SchedulePage(QWidget):
     def showEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().showEvent(event)
         self.refresh()
+        self._auto_timer.start()
+
+    def hideEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self._auto_timer.stop()
+        super().hideEvent(event)
 
     def _mode(self) -> str:
         return str(self.mode_combo.currentData() or "once")
@@ -502,18 +599,21 @@ class SchedulePage(QWidget):
         self.table.clearSelection()
         self._on_mode_changed()
 
-    def _on_select(self) -> None:
+    def _selected(self) -> ScheduleView | None:
         rows = self.table.selectionModel().selectedRows()
-        if not rows:
+        item = self.table.item(rows[0].row(), 0) if rows else None
+        return self._by_id.get(item.text()) if item else None
+
+    def _on_select(self) -> None:
+        view = self._selected()
+        if view is None or view.row.id == self._editing_id:
             return
-        r = rows[0].row()
-        sid = self.table.item(r, 0).text()
-        if sid == self._editing_id:
-            return
+        r = view.row
+        sid = r.id
         self._editing_id = sid
-        self.name_edit.setText(self.table.item(r, 1).text())
-        mode = self.table.item(r, 2).data(Qt.ItemDataRole.UserRole) or "cron"
-        when = self.table.item(r, 3).data(Qt.ItemDataRole.UserRole) or ""
+        self.name_edit.setText(r.name)
+        mode = (getattr(r, "mode", None) or "cron").lower()
+        _, when, _ = self._schedule_when(r)
         if mode == "once" and when:
             self.mode_combo.setCurrentIndex(self.mode_combo.findData("once"))
             try:
@@ -529,11 +629,10 @@ class SchedulePage(QWidget):
             self._on_mode_changed()
         else:
             self._apply_cron_to_freq_ui(str(when) or self.DEFAULT_CRON)
-        self.enabled_check.setChecked(self.table.item(r, 4).text() == "是")
-        host_id = self.table.item(r, 5).data(Qt.ItemDataRole.UserRole) or ""
-        hidx = self.host_combo.findData(host_id)
+        self.enabled_check.setChecked(bool(r.enabled))
+        hidx = self.host_combo.findData(r.host_id or "")
         self.host_combo.setCurrentIndex(hidx if hidx >= 0 else 0)
-        self.path_edit.setText(self.table.item(r, 8).text())
+        self.path_edit.setText(r.playbook_path)
         self.edit_hint.setText(f"当前：编辑 {sid[:8]}…")
 
     def _fmt_last_run(self, value: datetime | None) -> str:
@@ -543,13 +642,10 @@ class SchedulePage(QWidget):
             value = value.replace(tzinfo=timezone.utc)
         return value.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-    def _host_label(self, host_id: str | None) -> tuple[str, str]:
+    def _host_label(self, host_id: str | None) -> str:
         if not host_id:
-            return "本机", ""
-        for h in self.host_svc.list_hosts():
-            if h.id == host_id:
-                return f"{h.name} ({h.protocol.value})", host_id
-        return f"(已删除) {host_id[:8]}…", host_id
+            return "本机"
+        return self._hosts.get(host_id) or f"(已删除) {host_id[:8]}…"
 
     def _schedule_when(self, row) -> tuple[str, str, str]:
         """返回 (展示文案, 存贮数据, 模式标签)。"""
@@ -558,49 +654,163 @@ class SchedulePage(QWidget):
             if row.run_at:
                 local = _local_from_db(row.run_at)
                 return (
-                    f"一次 · {local.strftime('%Y-%m-%d %H:%M:%S')}",
+                    local.strftime("%Y-%m-%d %H:%M:%S"),
                     local.isoformat(),
                     "仅一次",
                 )
-            return "一次 · —", "", "仅一次"
+            return "—", "", "仅一次"
         cron = row.cron or ""
         return humanize_cron(cron), cron, "周期"
 
     def refresh(self) -> None:
         self._reload_hosts()
-        rows = self.container.scheduler.list_schedules()
-        self.table.setRowCount(0)
-        for r in rows:
-            i = self.table.rowCount()
-            self.table.insertRow(i)
-            host_text, host_id = self._host_label(r.host_id)
-            mode = (getattr(r, "mode", None) or "cron").lower()
-            when_text, when_data, mode_label = self._schedule_when(r)
-            vals = [
-                r.id,
-                r.name,
-                mode_label,
-                when_text,
-                "是" if r.enabled else "否",
-                host_text,
-                self._fmt_last_run(r.last_run_at),
-                r.last_status or "—",
-                r.playbook_path,
-            ]
-            for c, v in enumerate(vals):
-                item = table_item(v)
-                if c == 2:
-                    item.setData(Qt.ItemDataRole.UserRole, mode)
-                if c == 3:
-                    item.setData(Qt.ItemDataRole.UserRole, when_data)
-                if c == 5:
-                    item.setData(Qt.ItemDataRole.UserRole, host_id)
-                self.table.setItem(i, c, item)
-        if self._editing_id:
-            for i in range(self.table.rowCount()):
-                if self.table.item(i, 0).text() == self._editing_id:
-                    self.table.selectRow(i)
-                    break
+        self._hosts = {
+            self.host_combo.itemData(i): self.host_combo.itemText(i)
+            for i in range(1, self.host_combo.count())
+        }
+        self._load_views()
+        self._render(resize=True)
+
+    def _load_views(self) -> None:
+        self._views = build_overview(self.container.scheduler)
+        self._by_id = {v.row.id: v for v in self._views}
+
+    def _auto_refresh(self) -> None:
+        before = {v.row.id: (v.state, bool(v.row.enabled)) for v in self._views}
+        try:
+            self._load_views()
+        except Exception:  # noqa: BLE001  后台刷新失败时保留现有内容
+            return
+        after = {v.row.id: (v.state, bool(v.row.enabled)) for v in self._views}
+        sid = self._editing_id
+        if sid in before and sid in after and before[sid][1] != after[sid][1]:
+            # 一次性任务执行完会自动停用，同步到表单，避免再次保存时误启用
+            self.enabled_check.setChecked(after[sid][1])
+        self._render(resize=before != after)
+
+    def _on_header_clicked(self, index: int) -> None:
+        key = _COLUMNS[index][0]
+        if key == self._sort_col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = key
+            # 上次运行、耗时默认从新到旧、从长到短
+            self._sort_desc = key in ("last", "duration")
+        self._mark_sort_header()
+        self._render()
+
+    def _mark_sort_header(self) -> None:
+        # 主题样式下原生排序箭头不明显，直接写在表头文字里
+        for i, (key, label) in enumerate(_COLUMNS):
+            arrow = (" ↓" if self._sort_desc else " ↑") if key == self._sort_col else ""
+            self.table.horizontalHeaderItem(i).setText(label + arrow)
+
+    def _sort_key(self, v: ScheduleView):
+        r = v.row
+        match self._sort_col:
+            case "mode":
+                return self._schedule_when(r)[2]
+            case "plan":
+                return _plan_key(v)
+            case "enabled":
+                return 0 if r.enabled else 1
+            case "state":
+                return STATE_ORDER[v.state]
+            case "next":
+                return v.next_run
+            case "last":
+                return v.last_run
+            case "result":
+                if not v.result:
+                    return None
+                return _RESULT_ORDER.index(v.result) if v.result in _RESULT_ORDER else 99
+            case "duration":
+                return v.duration
+            case "summary":
+                return v.summary
+            case "session":
+                return v.session_id
+            case "host":
+                return self._host_label(r.host_id)
+            case "path":
+                return r.playbook_path
+        return r.name
+
+    def _cells(self, v: ScheduleView) -> dict[str, tuple[str, str, str]]:
+        """列 -> (文本, 提示, 颜色)。"""
+        r = v.row
+        when_text, when_data, mode_label = self._schedule_when(r)
+        fmt = self._fmt_last_run
+        span = ""
+        if v.started_at:
+            span = f"开始：{fmt(v.started_at)}"
+            if v.ended_at:
+                span += f"\n结束：{fmt(v.ended_at)}"
+        result = v.result_label or "—"
+        result_tip = f"{result}（{v.note}）" if v.note else result
+        summary = " ".join(v.summary.split()) or "—"
+        state_tip = v.state
+        if v.state == PENDING and not r.enabled:
+            state_tip = "待执行（已停用，启用后才会执行）"
+        cells = {
+            "id": r.id, "name": r.name, "mode": mode_label, "plan": when_text,
+            "enabled": "是" if r.enabled else "否", "state": v.state,
+            "next": fmt(v.next_run), "last": fmt(v.last_run), "result": result,
+            "duration": format_seconds(v.duration), "summary": summary,
+            "session": v.session_id[:8] or "—", "host": self._host_label(r.host_id),
+            "path": r.playbook_path,
+        }
+        tips = {
+            "state": state_tip, "result": result_tip, "summary": v.summary or summary,
+            "session": v.session_id or "—",
+        }
+        if r.cron and when_data:
+            tips["plan"] = f"{when_text}\nCron：{when_data}"
+        if span:
+            tips["duration"] = span
+            if v.state != RUNNING:
+                tips["last"] = span
+        state_color = "#8A96A3" if v.state == PENDING and not r.enabled else _COLORS.get(v.state, "")
+        colors = {"state": state_color, "result": _COLORS.get(v.result, "")}
+        return {k: (t, tips.get(k, t), colors.get(k, "")) for k, t in cells.items()}
+
+    def _render(self, resize: bool = False) -> None:
+        views = sort_views(self._views, self._sort_key, self._sort_desc)
+        vbar, hbar = self.table.verticalScrollBar(), self.table.horizontalScrollBar()
+        scroll = (vbar.value(), hbar.value())
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(views))
+            selected = -1
+            for i, v in enumerate(views):
+                if v.row.id == self._editing_id:
+                    selected = i
+                for key, (text, tip, color) in self._cells(v).items():
+                    item = self.table.item(i, COL[key])
+                    if item is not None and (item.text(), item.toolTip(),
+                                             item.data(Qt.ItemDataRole.UserRole)) == (
+                                                 text, tip, color):
+                        continue
+                    item = table_item(text, tooltip=tip)
+                    item.setData(Qt.ItemDataRole.UserRole, color)
+                    if color:
+                        item.setForeground(QColor(color))
+                    self.table.setItem(i, COL[key], item)
+            if selected >= 0:
+                rows = self.table.selectionModel().selectedRows()
+                if not rows or rows[0].row() != selected:
+                    self.table.selectRow(selected)
+            else:
+                self.table.clearSelection()
+        finally:
+            self.table.blockSignals(False)
+        if resize:
+            self.table.resizeColumnsToContents()
+            for key, i in COL.items():
+                width = self.table.columnWidth(i) + (12 if key == self._sort_col else 20)
+                self.table.setColumnWidth(i, min(width, _MAX_WIDTH.get(key, 240)))
+        vbar.setValue(scroll[0])
+        hbar.setValue(scroll[1])
 
     def _save(self) -> None:
         name = self.name_edit.text().strip()
@@ -657,31 +867,56 @@ class SchedulePage(QWidget):
             QMessageBox.critical(self, "失败", str(exc))
 
     def _tick(self) -> None:
-        fired = self.container.scheduler.tick_once()
+        # 放到后台执行，界面才能显示「执行中」
+        if not self.tick_btn.isEnabled():
+            return
+        self.tick_btn.setEnabled(False)
+        scheduler = self.container.scheduler
+
+        def work() -> None:
+            try:
+                outcome: object = scheduler.tick_once()
+            except Exception as exc:  # noqa: BLE001
+                outcome = exc
+            try:
+                self._tick_done.emit(outcome)
+            except RuntimeError:
+                pass  # 窗口已关闭
+
+        threading.Thread(target=work, name="aet-sched-manual", daemon=True).start()
+        QTimer.singleShot(300, self._auto_refresh)
+
+    def _on_tick_done(self, fired: object) -> None:
+        self.tick_btn.setEnabled(True)
+        if isinstance(fired, Exception):
+            QMessageBox.critical(self, "失败", str(fired))
+            self._auto_refresh()
+            return
         if fired:
             show_status(self, f"本次触发 {len(fired)} 个任务，可到「执行记录」查看。")
         else:
             show_status(self, "本次没有到期任务。")
-        self.refresh()
+        self._auto_refresh()
 
     def _toggle_enabled(self) -> None:
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
+        view = self._selected()
+        if view is None:
             QMessageBox.information(self, "提示", "请先选中一条调度。")
             return
-        sid = self.table.item(rows[0].row(), 0).text()
-        enabled_now = self.table.item(rows[0].row(), 4).text() == "是"
+        sid = view.row.id
+        enabled_now = bool(view.row.enabled)
         self.container.scheduler.set_enabled(sid, not enabled_now)
+        if sid == self._editing_id:
+            self.enabled_check.setChecked(not enabled_now)
         show_status(self, "调度已启用。" if not enabled_now else "调度已停用。")
         self.refresh()
 
     def _delete(self) -> None:
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
+        view = self._selected()
+        if view is None:
             QMessageBox.information(self, "提示", "请先选中一条调度。")
             return
-        sid = self.table.item(rows[0].row(), 0).text()
-        name = self.table.item(rows[0].row(), 1).text()
+        sid, name = view.row.id, view.row.name
         reply = QMessageBox.question(
             self,
             "确认删除",

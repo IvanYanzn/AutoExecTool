@@ -204,3 +204,72 @@ class ScheduleRow(Base):
     last_status: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
+
+class NotifyChannelRow(Base):
+    __tablename__ = "notify_channels"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    secret_blob: Mapped[str] = mapped_column(Text, default="")
+    secret_hints_json: Mapped[str] = mapped_column(Text, default="{}")
+    remark: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NotifyRecipientRow(Base):
+    __tablename__ = "notify_recipients"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    email: Mapped[str] = mapped_column(String(254), default="")
+    mobile: Mapped[str] = mapped_column(String(32), default="")
+    external_ids_json: Mapped[str] = mapped_column(Text, default="{}")
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    remark: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NotifyRuleRow(Base):
+    __tablename__ = "notify_rules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    events_json: Mapped[str] = mapped_column(Text, default="[]")
+    channel_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    recipient_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    template_id: Mapped[str] = mapped_column(String(64), default="default")
+    filters_json: Mapped[str] = mapped_column(Text, default="{}")
+    options_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NotifyRecordRow(Base):
+    __tablename__ = "notify_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    source: Mapped[str] = mapped_column(String(32), default="")
+    event_id: Mapped[str] = mapped_column(String(36), default="")
+    event_code: Mapped[str] = mapped_column(String(64), default="")
+    ref_id: Mapped[str] = mapped_column(String(64), default="")
+    rule_id: Mapped[str] = mapped_column(String(36), default="")
+    rule_name: Mapped[str] = mapped_column(String(64), default="")
+    channel_id: Mapped[str] = mapped_column(String(36), default="")
+    channel_name: Mapped[str] = mapped_column(String(64), default="")
+    channel_type: Mapped[str] = mapped_column(String(32), default="")
+    template_id: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(255), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    detail: Mapped[str] = mapped_column(Text, default="")
+    recipients_json: Mapped[str] = mapped_column(Text, default="{}")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+

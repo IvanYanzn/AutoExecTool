@@ -45,7 +45,7 @@ where = ["src"]
 version = { attr = "autoexectool.__version__" }
 
 [tool.setuptools.package-data]
-autoexectool = ["ui/theme/*.qss"]
+autoexectool = ["ui/theme/*.qss", "notification/templates/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

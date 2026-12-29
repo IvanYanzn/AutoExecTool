@@ -11,6 +11,8 @@ def run_gui() -> None:
     container = build_container()
     setup_logging(container.paths.logs_app)
     logger = get_logger("app")
+    if container.notification_error:
+        logger.error("notification init failed:\n%s", container.notification_error)
     lock = SingleInstanceLock(container.paths.tmp / "autoexectool.lock")
     try:
         lock.acquire()
@@ -44,8 +46,21 @@ def run_gui() -> None:
     container.scheduler.start_background(interval_sec=30.0)
 
     window = MainWindow(container)
+    notifier = None
+    if container.notification is not None:
+        try:
+            from autoexectool.ui.desktop_notifier import DesktopNotifier
+
+            notifier = DesktopNotifier(window)
+            notifier.attach(container.notification)
+        except Exception:  # noqa: BLE001
+            logger.exception("desktop notifier init failed")
     window.show()
     code = app.exec()
     container.scheduler.stop()
+    if container.notification is not None:
+        container.notification.shutdown(5.0)
+    if notifier is not None:
+        notifier.close()
     lock.release()
     sys.exit(code)

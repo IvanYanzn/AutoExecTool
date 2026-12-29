@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,6 +45,12 @@ def _to_utc_for_db(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+@dataclass(frozen=True)
+class ActiveRun:
+    started_at: datetime
+    session_id: str = ""
+
+
 class SchedulerService:
     def __init__(self, container: AppContainer) -> None:
         self.container = container
@@ -51,6 +58,39 @@ class SchedulerService:
         self._thread: threading.Thread | None = None
         self._last_fire: dict[str, datetime] = {}
         self._fire_lock = threading.Lock()
+        self._active: dict[str, ActiveRun] = {}
+        self._claimed: set[str] = set()
+
+    def active_runs(self) -> dict[str, ActiveRun]:
+        """本进程内正在执行的调度。"""
+        with self._fire_lock:
+            return dict(self._active)
+
+    def last_fire(self, schedule_id: str) -> datetime | None:
+        with self._fire_lock:
+            return self._last_fire.get(schedule_id)
+
+    def _bind_session(self, schedule_id: str, session_id: str) -> None:
+        with self._fire_lock:
+            run = self._active.get(schedule_id)
+            if run is not None:
+                self._active[schedule_id] = replace(run, session_id=session_id)
+
+    def _run_tracked(self, row: ScheduleRow, *, disable_after: bool) -> str:
+        with self._fire_lock:
+            self._active[row.id] = ActiveRun(datetime.now(timezone.utc))
+        try:
+            if disable_after:
+                # 另一轮扫描可能刚执行完同一条一次性任务
+                with self.container.session_factory() as session:
+                    fresh = session.get(ScheduleRow, row.id)
+                    if fresh is None or fresh.last_run_at is not None:
+                        return ""
+            return self._run_schedule(row, disable_after=disable_after)
+        finally:
+            with self._fire_lock:
+                self._active.pop(row.id, None)
+                self._claimed.discard(row.id)
 
     def list_schedules(self) -> list[ScheduleRow]:
         with self.container.session_factory() as session:
@@ -178,8 +218,12 @@ class SchedulerService:
 
         # 先记账，避免本批次执行期间被重复点名
         with self._fire_lock:
+            due = [(row, d) for row, d in due if row.id not in self._claimed]
             for row, _disable in due:
                 self._last_fire[row.id] = now
+                self._claimed.add(row.id)
+        if not due:
+            return []
 
         fired: list[str] = []
         workers = min(_MAX_PARALLEL_FIRES, len(due))
@@ -187,14 +231,14 @@ class SchedulerService:
             max_workers=workers, thread_name_prefix="aet-sched"
         ) as pool:
             futures = {
-                pool.submit(self._run_schedule, row, disable_after=disable): row.id
+                pool.submit(self._run_tracked, row, disable_after=disable): row.id
                 for row, disable in due
             }
             for fut in as_completed(futures):
                 sid = futures[fut]
                 try:
-                    fut.result()
-                    fired.append(sid)
+                    if fut.result():
+                        fired.append(sid)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("schedule %s failed: %s", sid, exc)
                     self._mark_failed(sid, exc)
@@ -222,6 +266,13 @@ class SchedulerService:
             if db_row:
                 db_row.last_status = f"Failed: {exc}"
                 session.commit()
+        bus = getattr(self.container, "event_bus", None)
+        if db_row and bus is not None:
+            from autoexectool.events.builtin import build_schedule_failed
+
+            bus.emit_lazy(
+                lambda: build_schedule_failed(db_row, exc, self.container.paths.playbooks)
+            )
 
     def _run_schedule(self, row: ScheduleRow, *, disable_after: bool) -> str:
         """触发一次流程执行：写入执行会话与 timeline，与手动执行同一套链路。"""
@@ -253,6 +304,7 @@ class SchedulerService:
             host_copy,
             credential=cred_copy,
             dry_run=False,
+            on_session=lambda sid: self._bind_session(row.id, sid),
             playbook_path=row.playbook_path,
             trigger="schedule",
         )

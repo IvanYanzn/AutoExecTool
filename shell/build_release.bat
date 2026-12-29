@@ -57,9 +57,15 @@ if errorlevel 1 (
 if not exist "dist_build" mkdir dist_build
 
 echo [AutoExecTool] PyInstaller packing (may take several minutes)...
-".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --name AutoExecTool --paths "%ROOT%\src" --add-data "%ROOT%\templates;templates" --add-data "%ROOT%\plugins;plugins" --add-data "%ROOT%\docs;docs" --add-data "%ROOT%\src\autoexectool\ui\theme\app.qss;autoexectool/ui/theme" --collect-all PySide6 --collect-all tzdata --collect-data autoexectool --hidden-import winrm --hidden-import paramiko --hidden-import croniter --hidden-import autoexectool --hidden-import autoexectool.ui.theme --hidden-import autoexectool.ui.theme.apply --distpath "%ROOT%\dist_build\dist" --workpath "%ROOT%\dist_build\work" --specpath "%ROOT%\dist_build" "%ROOT%\src\autoexectool\__main__.py"
+".venv\Scripts\pyinstaller.exe" --noconfirm --clean --windowed --name AutoExecTool --paths "%ROOT%\src" --add-data "%ROOT%\templates;templates" --add-data "%ROOT%\plugins;plugins" --add-data "%ROOT%\docs;docs" --add-data "%ROOT%\src\autoexectool\ui\theme\app.qss;autoexectool/ui/theme" --add-data "%ROOT%\src\autoexectool\notification\templates;autoexectool/notification/templates" --collect-all PySide6 --collect-all tzdata --collect-data autoexectool --hidden-import winrm --hidden-import paramiko --hidden-import croniter --hidden-import autoexectool --hidden-import autoexectool.ui.theme --hidden-import autoexectool.ui.theme.apply --distpath "%ROOT%\dist_build\dist" --workpath "%ROOT%\dist_build\work" --specpath "%ROOT%\dist_build" "%ROOT%\src\autoexectool\__main__.py"
 if errorlevel 1 (
   echo [AutoExecTool] ERROR: PyInstaller failed
+  set "EC=1"
+  goto :done
+)
+
+if not exist "dist_build\dist\AutoExecTool\_internal\autoexectool\notification\templates\default.yaml" (
+  echo [AutoExecTool] ERROR: notification template missing in bundle
   set "EC=1"
   goto :done
 )

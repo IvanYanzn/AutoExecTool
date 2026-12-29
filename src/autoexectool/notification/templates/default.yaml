@@ -1,0 +1,61 @@
+id: default
+name: 默认模板
+description: 适用于全部事件的通用通知
+version: 1
+
+# 通用文案：events 中没有对应项时使用
+title: "【{{event_name}}】{{subject}}"
+body: |
+  事件：{{event_name}}
+  对象：{{subject}}
+  时间：{{event_time}}
+  摘要：{{summary}}
+  来源：{{machine}}
+
+# 按事件覆盖，可只写 title 或 body
+events:
+  execution.started:
+    body: |
+      流程：{{playbook_name}}
+      目标主机：{{host_name}}
+      触发方式：{{trigger_name}}
+      步骤数：{{steps_total}}
+      开始时间：{{started_at}}
+      会话：{{session_short}}
+  execution.succeeded:
+    body: |
+      流程：{{playbook_name}}
+      目标主机：{{host_name}}
+      触发方式：{{trigger_name}}
+      完成步骤：{{steps_done}}/{{steps_total}}
+      耗时：{{duration}}
+      结束时间：{{ended_at}}
+      会话：{{session_short}}
+  execution.failed:
+    body: |
+      流程：{{playbook_name}}
+      目标主机：{{host_name}}
+      触发方式：{{trigger_name}}
+      失败步骤：{{failed_step}}
+      退出码：{{exit_code}}
+      原因：{{summary}}
+      错误输出：{{error_excerpt}}
+      耗时：{{duration}}
+      结束时间：{{ended_at}}
+      会话：{{session_short}}
+  execution.cancelled:
+    body: |
+      流程：{{playbook_name}}
+      目标主机：{{host_name}}
+      触发方式：{{trigger_name}}
+      已完成步骤：{{steps_done}}/{{steps_total}}
+      耗时：{{duration}}
+      结束时间：{{ended_at}}
+      会话：{{session_short}}
+  schedule.trigger_failed:
+    body: |
+      调度任务：{{schedule_name}}
+      流程文件：{{playbook_path}}
+      原因：{{summary}}
+      时间：{{event_time}}
+      来源：{{machine}}

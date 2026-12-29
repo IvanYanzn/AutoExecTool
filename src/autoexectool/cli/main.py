@@ -49,6 +49,11 @@ def init_master(
     password: str = typer.Option(..., prompt=True, hide_input=True, confirmation_prompt=True),
 ) -> None:
     """初始化主密码（首次使用）。"""
+    from autoexectool.security.crypto import MIN_MASTER_PASSWORD_LEN
+
+    if len(password) < MIN_MASTER_PASSWORD_LEN:
+        rprint(f"[red]主密码至少 {MIN_MASTER_PASSWORD_LEN} 位。[/red]")
+        raise typer.Exit(1)
     container = build_container()
     setup_logging(container.paths.logs_app)
     container.master_keys.initialize(password)
@@ -495,7 +500,14 @@ def gui_cmd() -> None:
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    finally:
+        import sys
+
+        boot = sys.modules.get("autoexectool.notification.bootstrap")
+        if boot is not None:
+            boot.shutdown_all(15.0)
 
 
 if __name__ == "__main__":

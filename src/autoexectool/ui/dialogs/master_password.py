@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QInputDialog, QLineEdit, QMessageBox, QWidget
 
-from autoexectool.security.crypto import MasterKeyManager
+from collections.abc import Callable
+
+from autoexectool.security.crypto import MIN_MASTER_PASSWORD_LEN, MasterKeyManager
 from autoexectool.ui.notify import show_status
 
 
@@ -14,13 +16,13 @@ def prompt_initialize_master(parent: QWidget, master_keys: MasterKeyManager) -> 
     pwd1, ok1 = QInputDialog.getText(
         parent,
         "设置主密码",
-        "请设置主密码（用于加密远程凭证，请妥善保管）：",
+        "请设置主密码（用于保护凭证和推送密钥，至少 8 位）。\n主密码无法找回，请妥善保管：",
         QLineEdit.EchoMode.Password,
     )
     if not ok1 or not pwd1:
         return False
-    if len(pwd1) < 4:
-        QMessageBox.warning(parent, "提示", "主密码至少 4 位。")
+    if len(pwd1) < MIN_MASTER_PASSWORD_LEN:
+        QMessageBox.warning(parent, "提示", f"主密码至少 {MIN_MASTER_PASSWORD_LEN} 位。")
         return False
     pwd2, ok2 = QInputDialog.getText(
         parent,
@@ -38,6 +40,23 @@ def prompt_initialize_master(parent: QWidget, master_keys: MasterKeyManager) -> 
     except Exception as exc:  # noqa: BLE001
         QMessageBox.critical(parent, "失败", str(exc))
         return False
+
+
+def prompt_verify_master(parent: QWidget, authorize: Callable[[str], str]) -> str:
+    """校验主密码并返回授权令牌，不解锁保险库；取消时返回空串。"""
+    while True:
+        text, ok = QInputDialog.getText(
+            parent, "验证主密码", "查看或修改已保存的密钥需要验证主密码：",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or not text:
+            return ""
+        try:
+            return authorize(text)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(parent, "验证失败", str(exc))
+            if "次数过多" in str(exc):
+                return ""
 
 
 def prompt_unlock_master(parent: QWidget, master_keys: MasterKeyManager) -> bool:
