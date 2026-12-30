@@ -193,3 +193,58 @@ def test_invalid_yaml_disables_props_until_reselect(tmp_path: Path) -> None:
     assert page.step_id.text() == "wait_port"
     _close(app, page, container)
     assert app is not None
+
+
+def test_new_resets_to_blank_playbook(tmp_path: Path) -> None:
+    app, page, container = _page(tmp_path)
+    page.yaml_edit.setPlainText(FULL_YAML)
+    page.current_path = tmp_path / "opened.yaml"
+    page.path_label.setText(str(page.current_path))
+    page._doc_dirty = False
+    app.processEvents()
+    page.canvas.select(0, 0)
+    app.processEvents()
+
+    page._new()
+    app.processEvents()
+
+    assert page.current_path is None
+    assert page.path_label.text() == "未打开文件"
+    assert page.name_edit.text() == "my-playbook"
+    assert "name: my-playbook" in page.yaml_edit.toPlainText()
+    assert "wait_port" not in page.yaml_edit.toPlainText()
+    assert page.canvas.selected is None
+    assert not page.step_id.isEnabled()
+    assert not page._doc_dirty
+    _close(app, page, container)
+    assert app is not None
+
+
+def test_new_keeps_content_when_discard_cancelled(tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    app, page, container = _page(tmp_path)
+    page.yaml_edit.setPlainText(FULL_YAML)
+    app.processEvents()
+    assert page._doc_dirty
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.No,
+    )
+    page._new()
+    app.processEvents()
+    assert "wait_port" in page.yaml_edit.toPlainText()
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+    page._new()
+    app.processEvents()
+    assert "wait_port" not in page.yaml_edit.toPlainText()
+    assert page.name_edit.text() == "my-playbook"
+    _close(app, page, container)
+    assert app is not None

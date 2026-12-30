@@ -31,6 +31,7 @@ from autoexectool.runtime_paths import playbooks_dir, templates_dir
 from autoexectool.ui.notify import show_status
 from autoexectool.ui.widgets.flow_canvas import FlowCanvas
 
+_BLANK_YAML = "name: my-playbook\nversion: 1\nstages:\n  - name: main\n    steps: []\n"
 _SUCCESS_KEYS = (
     "exit_code",
     "exit_codes",
@@ -51,6 +52,7 @@ class PlaybookPage(QWidget):
         self._syncing = False
         self._loading_props = False
         self._dirty_props = False
+        self._doc_dirty = False
         self.setMinimumSize(0, 0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -82,6 +84,9 @@ class PlaybookPage(QWidget):
         layout.addLayout(meta_row)
 
         toolbar = QHBoxLayout()
+        new_btn = QPushButton("新建")
+        new_btn.setToolTip("清空当前内容，开始一份空白流程")
+        new_btn.clicked.connect(self._new)
         load_btn = QPushButton("打开…")
         load_btn.clicked.connect(self._load)
         save_btn = QPushButton("保存 YAML")
@@ -100,6 +105,7 @@ class PlaybookPage(QWidget):
         self.del_btn = QPushButton("删除节点")
         self.del_btn.clicked.connect(self._delete_step)
         for b in (
+            new_btn,
             load_btn,
             save_btn,
             validate_btn,
@@ -131,9 +137,7 @@ class PlaybookPage(QWidget):
         yaml_layout.addWidget(QLabel("YAML（与画布双向同步）"))
         self.yaml_edit = QPlainTextEdit()
         self.yaml_edit.setMinimumHeight(80)
-        self.yaml_edit.setPlainText(
-            "name: my-playbook\nversion: 1\nstages:\n  - name: main\n    steps: []\n"
-        )
+        self.yaml_edit.setPlainText(_BLANK_YAML)
         self.yaml_edit.textChanged.connect(self._on_yaml_changed)
         yaml_layout.addWidget(self.yaml_edit, 1)
         center_split.addWidget(yaml_box)
@@ -327,6 +331,24 @@ class PlaybookPage(QWidget):
         if self._loading_props:
             return
         self._dirty_props = True
+        self._doc_dirty = True
+
+    def _mark_doc_dirty(self) -> None:
+        self._doc_dirty = True
+
+    def _has_unsaved_changes(self) -> bool:
+        return self._doc_dirty or self._dirty_props
+
+    def _confirm_discard(self, action: str) -> bool:
+        if not self._has_unsaved_changes():
+            return True
+        reply = QMessageBox.question(
+            self,
+            "未保存的修改",
+            f"当前流程有未保存的修改，{action}将丢弃这些修改。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def _set_row_visible(self, field: QWidget, visible: bool) -> None:
         self._props_form.setRowVisible(field, visible)
@@ -367,6 +389,7 @@ class PlaybookPage(QWidget):
             )
         finally:
             self._syncing = False
+        self._mark_doc_dirty()
         self._refresh_canvas(select=sel)
 
     def _refresh_canvas(self, select: tuple[int, int] | None = None) -> None:
@@ -385,6 +408,7 @@ class PlaybookPage(QWidget):
     def _on_yaml_changed(self) -> None:
         if self._syncing:
             return
+        self._mark_doc_dirty()
         self._refresh_canvas(select=self.canvas.selected)
         if self._dirty_props:
             return
@@ -668,7 +692,10 @@ class PlaybookPage(QWidget):
     def _apply_playbook_name(self) -> None:
         try:
             data = self._parse()
-            data["name"] = self.name_edit.text().strip() or data.get("name") or "my-playbook"
+            name = self.name_edit.text().strip() or data.get("name") or "my-playbook"
+            if str(data.get("name") or "") == str(name):
+                return
+            data["name"] = name
             self._dump(data)
         except Exception:  # noqa: BLE001
             pass
@@ -742,7 +769,38 @@ class PlaybookPage(QWidget):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "失败", str(exc))
 
+    def _reset_blank(self) -> None:
+        self._loading_props = True
+        try:
+            self.current_path = None
+            self._syncing = True
+            try:
+                self.yaml_edit.setPlainText(_BLANK_YAML)
+            finally:
+                self._syncing = False
+            self.name_edit.blockSignals(True)
+            self.name_edit.setText("my-playbook")
+            self.name_edit.blockSignals(False)
+            self.path_label.setText("未打开文件")
+            self.path_label.setToolTip("未打开文件")
+            self.canvas.clear_selection()
+            self._set_props_enabled(False)
+            self.props_hint.setText("在画布中点选一个步骤进行编辑")
+            self._refresh_canvas()
+        finally:
+            self._loading_props = False
+            self._dirty_props = False
+            self._doc_dirty = False
+        show_status(self, "已新建空白流程。")
+
+    def _new(self) -> None:
+        if not self._confirm_discard("新建"):
+            return
+        self._reset_blank()
+
     def _load(self) -> None:
+        if not self._confirm_discard("打开其他流程"):
+            return
         start = playbooks_dir()
         if not any(start.rglob("*.yaml")) and not any(start.rglob("*.yml")):
             start = templates_dir()
@@ -762,10 +820,11 @@ class PlaybookPage(QWidget):
             self._syncing = False
         self.path_label.setText(str(self.current_path))
         self.path_label.setToolTip(str(self.current_path))
-        self._dirty_props = False
         self.canvas.clear_selection()
         self._set_props_enabled(False)
         self._refresh_canvas()
+        self._dirty_props = False
+        self._doc_dirty = False
         show_status(self, f"已打开：{self.current_path}")
 
     def _save(self) -> None:
@@ -788,6 +847,7 @@ class PlaybookPage(QWidget):
         self.current_path = p
         self.path_label.setText(str(p))
         self.path_label.setToolTip(str(p))
+        self._doc_dirty = False
         show_status(self, f"已保存：{p}")
 
     def _validate(self) -> None:
