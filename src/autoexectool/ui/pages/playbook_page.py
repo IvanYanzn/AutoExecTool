@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -30,6 +31,15 @@ from autoexectool.runtime_paths import playbooks_dir, templates_dir
 from autoexectool.ui.notify import show_status
 from autoexectool.ui.widgets.flow_canvas import FlowCanvas
 
+_SUCCESS_KEYS = (
+    "exit_code",
+    "exit_codes",
+    "stdout_contains",
+    "stdout_not_contains",
+    "stderr_contains",
+)
+_SCHEDULE_KEYS = ("execute_at", "timezone", "if_past", "max_wait_sec")
+
 
 class PlaybookPage(QWidget):
     """可视化流程画布 + 节点属性 + YAML 三栏编辑。"""
@@ -41,6 +51,8 @@ class PlaybookPage(QWidget):
         self._syncing = False
         self._loading_props = False
         self._dirty_props = False
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -49,7 +61,7 @@ class PlaybookPage(QWidget):
         layout.addWidget(title)
         tip = QLabel(
             "中间为实时渲染的流程画布：点选节点可在右侧编辑属性（含计划执行时间 schedule）。"
-            "改完点「应用节点」写回 YAML；也可直接改底部 YAML，画布会同步刷新。"
+            "改完点「应用节点」写回 YAML；也可直接改底部 YAML，画布和属性会同步刷新。"
             "节点级等到点 ≠ 任务调度页的流程 Cron。"
         )
         tip.setObjectName("MutedLabel")
@@ -102,9 +114,12 @@ class PlaybookPage(QWidget):
         layout.addLayout(toolbar)
 
         main_split = QSplitter(Qt.Orientation.Horizontal)
+        main_split.setChildrenCollapsible(False)
 
         center_split = QSplitter(Qt.Orientation.Vertical)
+        center_split.setChildrenCollapsible(False)
         self.canvas = FlowCanvas()
+        self.canvas.setMinimumHeight(120)
         self.canvas.selection_changed.connect(self._on_canvas_selection)
         self.canvas.add_step_requested.connect(self._add_step)
         self.canvas.add_stage_requested.connect(self._add_stage)
@@ -115,6 +130,7 @@ class PlaybookPage(QWidget):
         yaml_layout.setContentsMargins(0, 0, 0, 0)
         yaml_layout.addWidget(QLabel("YAML（与画布双向同步）"))
         self.yaml_edit = QPlainTextEdit()
+        self.yaml_edit.setMinimumHeight(80)
         self.yaml_edit.setPlainText(
             "name: my-playbook\nversion: 1\nstages:\n  - name: main\n    steps: []\n"
         )
@@ -127,8 +143,8 @@ class PlaybookPage(QWidget):
         main_split.addWidget(center_split)
 
         props_wrap = QWidget()
-        props_wrap.setMinimumWidth(300)
-        props_wrap.setMaximumWidth(380)
+        props_wrap.setMinimumWidth(320)
+        props_wrap.setMaximumWidth(440)
         props_outer = QVBoxLayout(props_wrap)
         props_outer.setContentsMargins(0, 0, 0, 0)
         props_title = QLabel("节点属性")
@@ -139,15 +155,21 @@ class PlaybookPage(QWidget):
         self.props_hint.setWordWrap(True)
         props_outer.addWidget(self.props_hint)
 
-        props_scroll = QScrollArea()
-        props_scroll.setWidgetResizable(True)
-        props_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.props_scroll = QScrollArea()
+        self.props_scroll.setWidgetResizable(True)
+        self.props_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.props_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.props_scroll.setMinimumHeight(160)
         props_inner = QWidget()
-        form = QFormLayout(props_inner)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        props_inner.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self._props_form = QFormLayout(props_inner)
+        self._props_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self._props_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
 
         self.stage_name_edit = QLineEdit()
         self.stage_name_edit.setPlaceholderText("所属阶段名")
+        self.stage_parallel = QCheckBox("本阶段步骤并行")
         self.step_id = QLineEdit()
         self.kind_combo = QComboBox()
         self.kind_combo.addItem("动作 action", "action")
@@ -160,6 +182,12 @@ class PlaybookPage(QWidget):
             self.action_combo.addItem(row["label"], row["code"])
         self.use_playbook = QLineEdit()
         self.use_playbook.setPlaceholderText("子流程 YAML 路径")
+        self.playbook_vars_edit = QPlainTextEdit()
+        self.playbook_vars_edit.setObjectName("PlaybookVarsEdit")
+        self.playbook_vars_edit.setPlaceholderText(
+            "子流程变量覆盖（YAML 字典），例如：\nBRANCH: main"
+        )
+        self.playbook_vars_edit.setMinimumHeight(80)
         self.use_group = QLineEdit()
         self.use_group.setPlaceholderText("指令组名")
 
@@ -185,38 +213,58 @@ class PlaybookPage(QWidget):
         self.success_exit.setRange(-1, 255)
         self.success_exit.setValue(-1)
         self.success_exit.setSpecialValueText("默认")
+        self.success_exit_codes = QLineEdit()
+        self.success_exit_codes.setPlaceholderText("多个退出码，逗号分隔，例如 0,1")
+        self.success_stdout = QLineEdit()
+        self.success_stdout.setPlaceholderText("stdout 须包含")
+        self.success_stdout_not = QLineEdit()
+        self.success_stdout_not.setPlaceholderText("stdout 不得包含")
+        self.success_stderr = QLineEdit()
+        self.success_stderr.setPlaceholderText("stderr 须包含")
         self.timeout_sec = QSpinBox()
         self.timeout_sec.setRange(0, 86400)
         self.timeout_sec.setSpecialValueText("默认")
         self.timeout_sec.setValue(0)
         self.retries = QSpinBox()
         self.retries.setRange(0, 20)
+        self.retry_interval = QSpinBox()
+        self.retry_interval.setRange(0, 3600)
+        self.retry_interval.setValue(3)
+        self.retry_interval.setSuffix(" 秒")
 
         self.params_edit = QPlainTextEdit()
+        self.params_edit.setObjectName("PlaybookParamsEdit")
         self.params_edit.setPlaceholderText(
             "动作参数（YAML 字典），例如：\ncommand: echo hi\nlocal: ./dist\nremote: /tmp/x"
         )
-        self.params_edit.setMinimumHeight(120)
+        self.params_edit.setMinimumHeight(140)
 
-        form.addRow("阶段名", self.stage_name_edit)
-        form.addRow("步骤 ID", self.step_id)
-        form.addRow("类型", self.kind_combo)
-        form.addRow("动作", self.action_combo)
-        form.addRow("引用流程", self.use_playbook)
-        form.addRow("指令组", self.use_group)
-        form.addRow("目标主机", self.host_ref)
-        form.addRow("并行组", self.parallel_group)
-        form.addRow("", self.sched_enable)
-        form.addRow("execute_at", self.sched_at)
-        form.addRow("时区", self.sched_tz)
-        form.addRow("过期策略", self.sched_if_past)
-        form.addRow("最长等待秒", self.sched_max_wait)
-        form.addRow("成功退出码", self.success_exit)
-        form.addRow("超时秒", self.timeout_sec)
-        form.addRow("重试次数", self.retries)
-        form.addRow("参数 YAML", self.params_edit)
-        props_scroll.setWidget(props_inner)
-        props_outer.addWidget(props_scroll, 1)
+        self._props_form.addRow("阶段名", self.stage_name_edit)
+        self._props_form.addRow("", self.stage_parallel)
+        self._props_form.addRow("步骤 ID", self.step_id)
+        self._props_form.addRow("类型", self.kind_combo)
+        self._props_form.addRow("动作", self.action_combo)
+        self._props_form.addRow("引用流程", self.use_playbook)
+        self._props_form.addRow("子流程变量", self.playbook_vars_edit)
+        self._props_form.addRow("指令组", self.use_group)
+        self._props_form.addRow("目标主机", self.host_ref)
+        self._props_form.addRow("并行组", self.parallel_group)
+        self._props_form.addRow("", self.sched_enable)
+        self._props_form.addRow("execute_at", self.sched_at)
+        self._props_form.addRow("时区", self.sched_tz)
+        self._props_form.addRow("过期策略", self.sched_if_past)
+        self._props_form.addRow("最长等待秒", self.sched_max_wait)
+        self._props_form.addRow("成功退出码", self.success_exit)
+        self._props_form.addRow("成功退出码列表", self.success_exit_codes)
+        self._props_form.addRow("stdout 包含", self.success_stdout)
+        self._props_form.addRow("stdout 不含", self.success_stdout_not)
+        self._props_form.addRow("stderr 包含", self.success_stderr)
+        self._props_form.addRow("超时秒", self.timeout_sec)
+        self._props_form.addRow("重试次数", self.retries)
+        self._props_form.addRow("重试间隔", self.retry_interval)
+        self._props_form.addRow("参数 YAML", self.params_edit)
+        self.props_scroll.setWidget(props_inner)
+        props_outer.addWidget(self.props_scroll, 1)
 
         self.apply_btn = QPushButton("应用节点")
         self.apply_btn.setObjectName("PrimaryButton")
@@ -227,15 +275,17 @@ class PlaybookPage(QWidget):
         main_split.addWidget(props_wrap)
         main_split.setStretchFactor(0, 5)
         main_split.setStretchFactor(1, 2)
-        main_split.setSizes([760, 340])
+        main_split.setSizes([760, 380])
         layout.addWidget(main_split, 1)
 
         self._props_widgets = [
             self.stage_name_edit,
+            self.stage_parallel,
             self.step_id,
             self.kind_combo,
             self.action_combo,
             self.use_playbook,
+            self.playbook_vars_edit,
             self.use_group,
             self.host_ref,
             self.parallel_group,
@@ -245,14 +295,19 @@ class PlaybookPage(QWidget):
             self.sched_if_past,
             self.sched_max_wait,
             self.success_exit,
+            self.success_exit_codes,
+            self.success_stdout,
+            self.success_stdout_not,
+            self.success_stderr,
             self.timeout_sec,
             self.retries,
+            self.retry_interval,
             self.params_edit,
         ]
         for w in self._props_widgets:
+            w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self._wire_dirty(w)
         self._set_props_enabled(False)
-        self._on_kind_changed()
         self._refresh_canvas()
         self._sync_step_actions()
 
@@ -273,9 +328,13 @@ class PlaybookPage(QWidget):
             return
         self._dirty_props = True
 
+    def _set_row_visible(self, field: QWidget, visible: bool) -> None:
+        self._props_form.setRowVisible(field, visible)
+
     def _set_props_enabled(self, enabled: bool) -> None:
         for w in self._props_widgets:
             w.setEnabled(enabled)
+        self._on_kind_changed()
         self._sync_step_actions()
 
     def _sync_step_actions(self) -> None:
@@ -327,12 +386,34 @@ class PlaybookPage(QWidget):
         if self._syncing:
             return
         self._refresh_canvas(select=self.canvas.selected)
+        if self._dirty_props:
+            return
+        sel = self.canvas.selected
+        if not sel:
+            return
+        try:
+            data = self._parse()
+            stages = data.get("stages") or []
+            stage = stages[sel[0]]
+            steps = stage.get("steps") or []
+            if sel[1] >= len(steps):
+                raise IndexError("step missing")
+        except Exception:  # noqa: BLE001
+            self.props_hint.setText("YAML 暂不可解析，属性栏保持当前内容")
+            return
+        self._load_props(sel[0], sel[1], reset_scroll=False)
 
     def _on_kind_changed(self, *_args: Any) -> None:
         kind = self.kind_combo.currentData()
-        self.action_combo.setEnabled(kind == "action")
-        self.use_playbook.setEnabled(kind == "playbook")
-        self.use_group.setEnabled(kind == "group")
+        props_on = self.kind_combo.isEnabled()
+        self._set_row_visible(self.action_combo, kind == "action")
+        self._set_row_visible(self.use_playbook, kind == "playbook")
+        self._set_row_visible(self.playbook_vars_edit, kind == "playbook")
+        self._set_row_visible(self.use_group, kind == "group")
+        self.action_combo.setEnabled(props_on and kind == "action")
+        self.use_playbook.setEnabled(props_on and kind == "playbook")
+        self.playbook_vars_edit.setEnabled(props_on and kind == "playbook")
+        self.use_group.setEnabled(props_on and kind == "group")
 
     def _on_canvas_selection(self, stage_idx: int, step_idx: int) -> None:
         if stage_idx < 0:
@@ -352,14 +433,43 @@ class PlaybookPage(QWidget):
                 return
         self._load_props(stage_idx, step_idx)
 
-    def _load_props(self, stage_idx: int, step_idx: int) -> None:
+    def _yaml_dict_text(self, value: Any) -> str:
+        if not value:
+            return ""
+        return yaml.safe_dump(value, allow_unicode=True, sort_keys=False).rstrip()
+
+    def _parse_yaml_dict(self, text: str, *, label: str) -> dict[str, Any]:
+        raw = text.strip()
+        if not raw:
+            return {}
+        loaded = yaml.safe_load(raw)
+        if loaded is None:
+            return {}
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{label} 须为字典（键值对）")
+        return loaded
+
+    def _parse_exit_codes(self, text: str) -> list[int]:
+        parts = [p.strip() for p in text.replace("，", ",").split(",") if p.strip()]
+        codes: list[int] = []
+        for part in parts:
+            try:
+                codes.append(int(part))
+            except ValueError as exc:
+                raise ValueError(f"成功退出码列表含有无效数字：{part}") from exc
+        return codes
+
+    def _load_props(self, stage_idx: int, step_idx: int, *, reset_scroll: bool = True) -> None:
         try:
             data = self._parse()
             stages = self._ensure_stages(data)
             stage = stages[stage_idx]
             step = stage["steps"][step_idx]
+            if not isinstance(stage, dict) or not isinstance(step, dict):
+                raise ValueError("选中步骤格式无效")
         except Exception:  # noqa: BLE001
             self._set_props_enabled(False)
+            self.props_hint.setText("当前 YAML 无法加载该节点，请先修正 YAML 后再点选")
             return
 
         self._loading_props = True
@@ -367,14 +477,20 @@ class PlaybookPage(QWidget):
             self._set_props_enabled(True)
             self.props_hint.setText(f"正在编辑：阶段 {stage_idx + 1} / 步骤 {step_idx + 1}")
             self.stage_name_edit.setText(str(stage.get("name") or ""))
+            self.stage_parallel.setChecked(bool(stage.get("parallel")))
             self.step_id.setText(str(step.get("id") or ""))
 
             if step.get("use_playbook"):
                 self.kind_combo.setCurrentIndex(self.kind_combo.findData("playbook"))
                 self.use_playbook.setText(str(step.get("use_playbook") or ""))
+                pb_vars = step.get("playbook_vars") or step.get("variables") or {}
+                self.playbook_vars_edit.setPlainText(
+                    self._yaml_dict_text(pb_vars if isinstance(pb_vars, dict) else {})
+                )
             elif step.get("use_group"):
                 self.kind_combo.setCurrentIndex(self.kind_combo.findData("group"))
                 self.use_group.setText(str(step.get("use_group") or ""))
+                self.playbook_vars_edit.clear()
             else:
                 self.kind_combo.setCurrentIndex(self.kind_combo.findData("action"))
                 action = str(step.get("action") or "")
@@ -383,6 +499,9 @@ class PlaybookPage(QWidget):
                     idx = self.action_combo.findText(action, Qt.MatchFlag.MatchContains)
                 if idx >= 0:
                     self.action_combo.setCurrentIndex(idx)
+                self.use_playbook.clear()
+                self.playbook_vars_edit.clear()
+                self.use_group.clear()
 
             self.host_ref.setText(str(step.get("host") or ""))
             self.parallel_group.setText(str(step.get("parallel_group") or ""))
@@ -402,18 +521,25 @@ class PlaybookPage(QWidget):
                 self.success_exit.setValue(int(sw["exit_code"]))
             else:
                 self.success_exit.setValue(-1)
+            codes = (sw or {}).get("exit_codes")
+            if isinstance(codes, (list, tuple)):
+                self.success_exit_codes.setText(",".join(str(int(c)) for c in codes))
+            else:
+                self.success_exit_codes.clear()
+            self.success_stdout.setText(str((sw or {}).get("stdout_contains") or ""))
+            self.success_stdout_not.setText(str((sw or {}).get("stdout_not_contains") or ""))
+            self.success_stderr.setText(str((sw or {}).get("stderr_contains") or ""))
 
             self.timeout_sec.setValue(int(step["timeout_sec"]) if step.get("timeout_sec") else 0)
             self.retries.setValue(int(step.get("retries") or 0))
+            interval = step.get("retry_interval_sec")
+            self.retry_interval.setValue(int(interval) if interval is not None else 3)
 
             params = {k: v for k, v in step.items() if k not in STEP_META}
-            if params:
-                self.params_edit.setPlainText(
-                    yaml.safe_dump(params, allow_unicode=True, sort_keys=False).rstrip()
-                )
-            else:
-                self.params_edit.clear()
+            self.params_edit.setPlainText(self._yaml_dict_text(params))
             self._on_kind_changed()
+            if reset_scroll:
+                self.props_scroll.verticalScrollBar().setValue(0)
         finally:
             self._loading_props = False
             self._dirty_props = False
@@ -433,30 +559,33 @@ class PlaybookPage(QWidget):
             steps = stage.setdefault("steps", [])
             if step_idx >= len(steps):
                 raise ValueError("选中步骤已不存在，请重新点选")
+            old = steps[step_idx] if isinstance(steps[step_idx], dict) else {}
 
             stage_name = self.stage_name_edit.text().strip()
             if stage_name:
                 stage["name"] = stage_name
+            if self.stage_parallel.isChecked():
+                stage["parallel"] = True
+            else:
+                stage.pop("parallel", None)
 
             kind = self.kind_combo.currentData()
             step: dict[str, Any] = {"id": self.step_id.text().strip() or f"step{step_idx + 1}"}
-
-            params_text = self.params_edit.toPlainText().strip()
-            params: dict[str, Any] = {}
-            if params_text:
-                loaded = yaml.safe_load(params_text)
-                if loaded is None:
-                    params = {}
-                elif not isinstance(loaded, dict):
-                    raise ValueError("参数 YAML 须为字典（键值对）")
-                else:
-                    params = loaded
+            params = self._parse_yaml_dict(self.params_edit.toPlainText(), label="参数 YAML")
+            overlap = sorted(k for k in params if k in STEP_META)
+            if overlap:
+                raise ValueError("参数 YAML 不能包含步骤元数据字段：" + ", ".join(overlap))
 
             if kind == "playbook":
                 ref = self.use_playbook.text().strip()
                 if not ref:
                     raise ValueError("请填写引用流程路径")
                 step["use_playbook"] = ref
+                pb_vars = self._parse_yaml_dict(
+                    self.playbook_vars_edit.toPlainText(), label="子流程变量"
+                )
+                if pb_vars:
+                    step["playbook_vars"] = pb_vars
             elif kind == "group":
                 g = self.use_group.text().strip()
                 if not g:
@@ -479,21 +608,49 @@ class PlaybookPage(QWidget):
                 at = self.sched_at.text().strip()
                 if not at:
                     raise ValueError("启用计划执行时间时请填写 execute_at")
+                old_sched = old.get("schedule") if isinstance(old.get("schedule"), dict) else {}
                 schedule: dict[str, Any] = {
-                    "execute_at": at,
-                    "timezone": self.sched_tz.text().strip() or "Asia/Shanghai",
-                    "if_past": self.sched_if_past.currentData(),
+                    k: v for k, v in old_sched.items() if k not in _SCHEDULE_KEYS
                 }
+                schedule.update(
+                    {
+                        "execute_at": at,
+                        "timezone": self.sched_tz.text().strip() or "Asia/Shanghai",
+                        "if_past": self.sched_if_past.currentData(),
+                    }
+                )
                 if self.sched_max_wait.value() > 0:
                     schedule["max_wait_sec"] = int(self.sched_max_wait.value())
                 step["schedule"] = schedule
 
-            if self.success_exit.value() >= 0:
-                step["success_when"] = {"exit_code": int(self.success_exit.value())}
+            success_when: dict[str, Any] = {}
+            old_sw = old.get("success_when") if isinstance(old.get("success_when"), dict) else {}
+            for key, value in old_sw.items():
+                if key not in _SUCCESS_KEYS:
+                    success_when[key] = value
+            codes = self._parse_exit_codes(self.success_exit_codes.text())
+            if codes:
+                success_when["exit_codes"] = codes
+            elif self.success_exit.value() >= 0:
+                success_when["exit_code"] = int(self.success_exit.value())
+            stdout = self.success_stdout.text()
+            stdout_not = self.success_stdout_not.text()
+            stderr = self.success_stderr.text()
+            if stdout:
+                success_when["stdout_contains"] = stdout
+            if stdout_not:
+                success_when["stdout_not_contains"] = stdout_not
+            if stderr:
+                success_when["stderr_contains"] = stderr
+            if success_when:
+                step["success_when"] = success_when
+
             if self.timeout_sec.value() > 0:
                 step["timeout_sec"] = int(self.timeout_sec.value())
             if self.retries.value() > 0:
                 step["retries"] = int(self.retries.value())
+            if self.retry_interval.value() != 3:
+                step["retry_interval_sec"] = int(self.retry_interval.value())
 
             steps[step_idx] = step
             data["name"] = self.name_edit.text().strip() or data.get("name") or "my-playbook"

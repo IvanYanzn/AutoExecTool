@@ -129,7 +129,11 @@ class MainWindow(QMainWindow):
             SettingsPage(container),
         ]
         for p in pages:
-            self.stack.addWidget(_PageScroll(p))
+            # 流程编排页内部已有画布 / 属性 / YAML 滚动，再包一层会抢焦点和滚轮
+            if isinstance(p, PlaybookPage):
+                self.stack.addWidget(p)
+            else:
+                self.stack.addWidget(_PageScroll(p))
         right.addWidget(self.stack)
         layout.addLayout(right, 1)
 

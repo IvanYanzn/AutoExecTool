@@ -98,6 +98,20 @@ QPlainTextEdit:focus, QTextEdit:focus, QLineEdit:focus, QComboBox:focus, QSpinBo
   border-color: #0F6E8C;
 }
 
+QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDateEdit:disabled, QTimeEdit:disabled, QDateTimeEdit:disabled {
+  background-color: #EEF1F4;
+  color: #9AA6B2;
+  border-color: #E2E8EE;
+}
+
+QPlainTextEdit#PlaybookParamsEdit {
+  min-height: 140px;
+}
+
+QPlainTextEdit#PlaybookVarsEdit {
+  min-height: 80px;
+}
+
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDateEdit:hover, QTimeEdit:hover, QDateTimeEdit:hover {
   border-color: #B7C3CE;
 }
